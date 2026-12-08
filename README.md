@@ -8,6 +8,9 @@ Meritline brings real-time achievement tracking, unlock notifications, automatic
 
 No external launcher. No additional application. Just play.
 
+<img width="1907" height="999" alt="image" src="https://github.com/user-attachments/assets/05bd6cb5-5700-4f47-8a2b-03000ca44590" />
+
+
 ---
 
 ## Features
