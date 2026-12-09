@@ -1,0 +1,101 @@
+//! Two independent languages: saved title profile for entries; LARP F10 for interface.
+use std::sync::atomic::{AtomicU8, Ordering};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Locale { Unknown=0, Pt=1, En=2, Ru=3, Es=4, Fr=5, De=6, It=7, Pl=8, Ko=9, ZhCn=10, ZhTw=11, Ja=12, PtPt=13, Tr=14 }
+const ALL: [Locale; 15] = [Locale::Unknown,Locale::Pt,Locale::En,Locale::Ru,Locale::Es,Locale::Fr,Locale::De,Locale::It,Locale::Pl,Locale::Ko,Locale::ZhCn,Locale::ZhTw,Locale::Ja,Locale::PtPt,Locale::Tr];
+static GAME: AtomicU8=AtomicU8::new(0);
+static UI: AtomicU8=AtomicU8::new(2);
+fn get(a:&AtomicU8)->Locale { ALL.get(a.load(Ordering::Relaxed) as usize).copied().unwrap_or(Locale::Unknown) }
+pub fn active()->Locale { get(&GAME) }
+pub fn set(l:Locale){ GAME.store(l as u8, Ordering::Relaxed); }
+pub fn ui()->Locale { get(&UI) }
+pub fn set_ui(l:Locale){ UI.store(l as u8, Ordering::Relaxed); }
+// pt/en are confirmed in the title's saved profile. Remaining aliases are candidates,
+// derived from language tags, not measured title profiles. Unknown hashes stay neutral.
+pub const TAGS: &[(Locale,&[&str])] = &[
+    (Locale::Pt,&["pt","pt-br","pt_br","ptbr"]),
+    (Locale::PtPt,&["pt-pt","pt_pt","ptpt"]),
+    (Locale::En,&["en","en-us","en-gb","en-au","en-ca","en-nz","en-ie"]),
+    (Locale::Ru,&["ru","ru-ru"]),
+    (Locale::Es,&["es","es-es","es-mx","es-us","es-ar","es-419","mx","esmx"]),
+    (Locale::Fr,&["fr","fr-fr","fr-ca","fr-be","fr-ch"]),
+    (Locale::De,&["de","de-de","de-at","de-ch"]),
+    (Locale::It,&["it","it-it"]),
+    (Locale::Pl,&["pl","pl-pl"]),
+    (Locale::Ko,&["ko","ko-kr","kr"]),
+    (Locale::ZhCn,&["zh-cn","zh_cn","zhcn","zh-hans","zh-sg","zhs"]),
+    (Locale::ZhTw,&["zh-tw","zh_tw","zhtw","zh-hant","zh-hk","zht"]),
+    (Locale::Ja,&["ja","ja-jp","jp"]),
+    (Locale::Tr,&["tr","tr-tr"]),
+];
+pub fn from_tag(tag:&str)->Locale {
+    let tag=tag.trim().to_ascii_lowercase();
+    if tag=="default" { return Locale::En; }
+    TAGS.iter().find(|(_,tags)| tags.contains(&tag.as_str())).map(|(l,_)|*l).unwrap_or(Locale::Unknown)
+}
+fn catalog(l:Locale)->Option<&'static str> { Some(match l {
+    Locale::Pt=>include_str!("catalog_pt-BR.tsv"), Locale::PtPt=>include_str!("catalog_pt-PT.tsv"),
+    Locale::En=>include_str!("catalog_en.tsv"), Locale::Es=>include_str!("catalog_es.tsv"),
+    Locale::Fr=>include_str!("catalog_fr.tsv"), Locale::De=>include_str!("catalog_de.tsv"),
+    Locale::It=>include_str!("catalog_it.tsv"), Locale::Pl=>include_str!("catalog_pl.tsv"),
+    Locale::Ko=>include_str!("catalog_ko.tsv"), Locale::ZhCn=>include_str!("catalog_zh-CN.tsv"),
+    Locale::ZhTw=>include_str!("catalog_zh-TW.tsv"), Locale::Ja=>include_str!("catalog_ja.tsv"),
+    Locale::Tr=>include_str!("catalog_tr.tsv"), Locale::Ru|Locale::Unknown=>return None,
+}) }
+pub fn entry(id:usize)->(String,u32,String) {
+    let (ru,score,desc)=crate::data::LIST[id];
+    let l=active();
+    if l==Locale::Ru { return (ru.into(),score,desc.into()); }
+    if let Some(line)=catalog(l).and_then(|c| c.lines().nth(id)) {
+        let mut f=line.splitn(3,'\t');
+        if f.next().and_then(|x|x.parse::<usize>().ok())==Some(id+1) {
+            if let (Some(n),Some(d))=(f.next(),f.next()){return(n.into(),score,d.into())}
+        }
+    }
+    (format!("#{}",id+1),score,String::new())
+}
+#[derive(Clone,Copy)]
+pub enum Word { Title, All, Unlocked }
+pub fn text(w:Word)->&'static str {
+    let a=match ui() {
+        Locale::Pt|Locale::PtPt=>["Conquistas","Todas as conquistas","Conquista desbloqueada"],
+        Locale::Ru=>["Достижения","Все достижения","Достижение разблокировано"],
+        Locale::Es=>["Logros","Todos los logros","Logro desbloqueado"],
+        Locale::Fr=>["Succès","Tous les succès","Succès déverrouillé"],
+        Locale::De=>["Erfolge","Alle Erfolge","Erfolg freigeschaltet"],
+        Locale::It=>["Obiettivi","Tutti gli obiettivi","Obiettivo sbloccato"],
+        Locale::Pl=>["Osiągnięcia","Wszystkie osiągnięcia","Odblokowano osiągnięcie"],
+        Locale::Ko=>["도전 과제","모든 도전 과제","도전 과제 달성"],
+        Locale::ZhCn=>["成就","所有成就","成就已解锁"],
+        Locale::ZhTw=>["成就","所有成就","成就已解鎖"],
+        Locale::Ja=>["実績","すべての実績","実績を解除しました"],
+        Locale::Tr=>["Başarımlar","Tüm başarımlar","Başarım açıldı"],
+        _=>["Achievements","All achievements","Achievement unlocked"],
+    };
+    a[match w {Word::Title=>0,Word::All=>1,Word::Unlocked=>2}]
+}
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    #[test]
+    fn complete_catalogs() {
+        for l in ALL {
+            if let Some(catalog)=catalog(l) {
+                assert_eq!(catalog.lines().count(), crate::state::COUNT);
+                for (i,line) in catalog.lines().enumerate() {
+                    let fields: Vec<_> = line.splitn(3,'\t').collect();
+                    assert_eq!(fields.len(),3);
+                    assert_eq!(fields[0].parse::<usize>().unwrap(),i+1);
+                    assert!(!fields[1].is_empty() && !fields[2].is_empty());
+                }
+            }
+        }
+    }
+    #[test]
+    fn language_tags() {
+        for &(l,tags) in TAGS { for tag in tags { assert_eq!(from_tag(tag),l); } }
+        assert_eq!(from_tag("default"),Locale::En);
+        assert_eq!(from_tag("unknown"),Locale::Unknown);
+    }
+}

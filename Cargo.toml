@@ -1,0 +1,14 @@
+[package]
+name = "achievements"
+version = "1.0.0"
+edition = "2021"
+authors = ["SumoNoir"]
+license = "MIT"
+description = "Xbox-style achievements for larp"
+repository = "https://github.com/Sumo1433/larp-achievements"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+panic = "abort"
