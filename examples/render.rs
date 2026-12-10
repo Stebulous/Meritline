@@ -4,7 +4,7 @@ fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).expect("output folder"));
     let theme = match std::env::args().nth(2) {
         Some(path) => {
-            let text = achievements::theme_store::read(path.as_ref()).expect("readable theme file");
+            let text = achievements::ini::read(path.as_ref()).expect("readable theme file");
             let parsed = achievements::theme::Theme::parse(&text);
             for w in &parsed.warnings {
                 eprintln!("{path}: {w}");
@@ -19,6 +19,6 @@ fn main() {
     let icons = achievements::icons::load_all(&out.join("icons"));
     std::fs::write(out.join("toast.bmp"), achievements::draw::toast(0, icons[0].as_ref(), 1.0, &theme).expect("GDI canvas unavailable").to_bmp()).unwrap();
     for page in 0..achievements::draw::pages() {
-        std::fs::write(out.join(format!("list{}.bmp",page+1)), achievements::draw::list(&p, &icons, page, 1.0, 1080, &theme).expect("GDI canvas unavailable").to_bmp()).unwrap();
+        std::fs::write(out.join(format!("list{}.bmp",page+1)), achievements::draw::list(&p, &icons, page, 1.0, 1080, achievements::settings::Side::Left, &theme).expect("GDI canvas unavailable").to_bmp()).unwrap();
     }
 }

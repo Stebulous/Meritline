@@ -3,6 +3,7 @@
 //! Colors, gradients, fonts and corner radii come from the active theme (see theme.rs).
 use crate::data::LIST;
 use crate::icons::Icon;
+use crate::settings::Side;
 use crate::state::Progress;
 use crate::theme::{Color, Fill, Font, Theme};
 use crate::win::*;
@@ -416,8 +417,9 @@ pub fn toast(id: usize, icon: Option<&Icon>, s: f32, theme: &Theme) -> Option<Ca
     Some(c)
 }
 
-/// Full-height sidebar, no floating container or card backgrounds.
-pub fn list(p: &Progress, icons: &[Option<Icon>], page: usize, s: f32, height: i32, theme: &Theme) -> Option<Canvas> {
+/// Full-height sidebar, no floating container or card backgrounds. `side` is the window edge
+/// it is docked to; the edge line runs along the other, inner side.
+pub fn list(p: &Progress, icons: &[Option<Icon>], page: usize, s: f32, height: i32, side: Side, theme: &Theme) -> Option<Canvas> {
     if !s.is_finite() || s <= 0.0 { return None; }
     let page = page.min(pages().saturating_sub(1));
     let mut c = Canvas::new((PANEL_W*s).round().max(1.0) as i32, height)?;
@@ -426,7 +428,8 @@ pub fn list(p: &Progress, icons: &[Option<Icon>], page: usize, s: f32, height: i
     c.fill(0.0, 0.0, PANEL_W*s, height as f32, 0.0, &t.background);
     // The background as it is at each pixel, for cutouts that must match it exactly.
     let backdrop = t.background.sampler(0.0, 0.0, PANEL_W*s, height as f32);
-    c.rrect((PANEL_W-1.0)*s, 0.0, s, height as f32, 0.0, t.edge);
+    let edge_x = match side { Side::Left => (PANEL_W-1.0)*s, Side::Right => 0.0 };
+    c.rrect(edge_x, 0.0, s, height as f32, 0.0, t.edge);
     let (n, score) = p.unlocked();
     c.text(crate::locale::text(crate::locale::Word::Title), 16.0*s, 12.0*s, 312.0*s, 39.0*s, 23.0*s, &f.title, t.title, LINE);
     c.ring(29.0*s, 71.0*s, 13.0*s, 2.0*s, t.accent);
@@ -519,13 +522,21 @@ mod layout_tests {
         p.apply(1, 100, 5);
         p.apply(2, 40, 5);
         for theme in [Theme::builtin(), classic] {
-            let mut c = list(&p, &[], 0, 1.0, 1080, &theme).expect("drawer canvas");
-            assert_eq!((c.w, c.h), (344, 1080));
             let at = theme.panel.background.sampler(0.0, 0.0, 344.0, 1080.0);
-            // Margins left of the content: background only.
-            for (x, y) in [(4, 4), (6, 540), (4, 1075)] {
+            let background = |c: &mut Canvas, x: usize, y: usize| {
                 let (want, got) = (premultiplied(at(x as f32 + 0.5, y as f32 + 0.5)), channels(c.px()[y * 344 + x]));
-                assert!(want.iter().zip(got).all(|(a, b)| a.abs_diff(b) <= 1), "{}: drawer ({x},{y}) {got:?} != {want:?}", theme.name);
+                want.iter().zip(got).all(|(a, b)| a.abs_diff(b) <= 1)
+            };
+            for side in [Side::Left, Side::Right] {
+                let mut c = list(&p, &[], 0, 1.0, 1080, side, &theme).expect("drawer canvas");
+                assert_eq!((c.w, c.h), (344, 1080));
+                // Margins left of the content: background only.
+                for (x, y) in [(4, 4), (6, 540), (4, 1075)] {
+                    assert!(background(&mut c, x, y), "{}: drawer ({x},{y})", theme.name);
+                }
+                // The edge line is on the inner side: away from the window edge.
+                let (inner, outer) = if side == Side::Left { (343, 0) } else { (0, 343) };
+                assert!(!background(&mut c, inner, 540) && background(&mut c, outer, 540), "{}: {side:?} edge", theme.name);
             }
             let mut t = toast(0, None, 1.0, &theme).expect("toast canvas");
             assert_eq!((t.w, t.h), (420, 92));

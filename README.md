@@ -37,6 +37,7 @@ No external launcher. No additional application. Just play.
 - Smooth, subtle transitions.
 - Achievement notification sound.
 - Themes that you can import, edit and export as files.
+- A settings file for the drawer side, the notification corner, time on screen and sound.
 
 ### Controller Integration
 
@@ -45,6 +46,7 @@ Meritline is designed to provide a console-like experience.
 Press the Xbox Guide button to open the achievements overlay directly from your controller.
 
 The game automatically pauses while the overlay is open and resumes when it is closed on supported configurations.
+To turn off the pause, set `pause_game = no` in [Settings](#settings).
 
 ### Automatic Localization
 
@@ -183,6 +185,7 @@ Independent builds may differ from the published DLL due to compiler versions an
 | Input | Action |
 |---|---|
 | Xbox Guide button | Open / Close overlay |
+| LB + RB + D-Pad Down | Open / Close overlay |
 | D-Pad Left / Up | Previous page |
 | D-Pad Right / Down | Next page |
 | B | Close overlay |
@@ -212,6 +215,9 @@ To prevent this conflict, disable the controller shortcut under:
 
 Meritline does not require Xbox Game Bar to be uninstalled.
 
+You can also set `guide_button = no` in [Settings](#settings).
+Then the Guide button does not open the overlay. Use **LB + RB + D-Pad Down** to open it.
+
 ## Save Data and Runtime Updates
 
 Meritline captures achievement events directly from the game.
@@ -227,6 +233,29 @@ Achievement progress is also stored locally, outside the LARP installation direc
 When switching between compatible LARP builds, simply preserve your existing game saves and place the DLL inside the new runtime's `mods` folder.
 
 There is no need to start a new game.
+
+## Settings
+
+Meritline reads its options from `%LOCALAPPDATA%\victory\Achievements\settings.ini`.
+If the file does not exist, Meritline writes it with the default values when the game starts.
+
+Edit the file and save it.
+Meritline applies the change about 1 second later, while the game runs.
+
+| Section | Key | Values | Default |
+|---|---|---|---|
+| `[drawer]` | `side` | `left` or `right`: the edge of the game window for the achievements drawer. | `left` |
+| `[drawer]` | `pause_game` | `yes` or `no`: pause the game while the drawer is open, on supported configurations. | `yes` |
+| `[notification]` | `corner` | `top-left`, `top-right`, `bottom-left` or `bottom-right`. | `top-right` |
+| `[notification]` | `seconds` | The time on screen, from `1` to `30` seconds. | `4.5` |
+| `[notification]` | `sound` | `yes` or `no`: play the unlock sound. | `yes` |
+| `[controller]` | `guide_button` | `yes` or `no`: the Xbox Guide button opens and closes the drawer. | `yes` |
+
+If the drawer is open on the same side as the notification, the notification shows next to the drawer.
+
+Each key that is not in the file keeps its default value.
+Meritline ignores values that are not valid and writes a warning with the line number to `achievements.log`.
+To restore all defaults, delete `settings.ini`. Meritline writes a new file when the game starts.
 
 ## Themes
 
@@ -357,6 +386,7 @@ The source code is available for independent security review.
 - [x] Standalone DLL release
 - [x] Public source code
 - [x] Theme files
+- [x] Settings file
 - [ ] Full language mapping validation
 - [ ] Additional runtime compatibility testing
 - [ ] Expanded automatic compatibility discovery

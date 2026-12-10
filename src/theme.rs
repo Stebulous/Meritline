@@ -2,12 +2,10 @@
 //! A theme is a plain-text INI file (see themes/dusk.ini), so themes can be shared as files.
 //! Keys that a file leaves out keep the built-in theme's values, and each problem in a file
 //! becomes a warning instead of an error.
-use std::fmt::Write;
+use crate::ini::{self, slot, Slot, Value};
 
 /// The built-in default theme, embedded from the repository's themes folder.
 pub const BUILTIN: &str = include_str!("../themes/dusk.ini");
-/// Theme files above this size are not read.
-pub const MAX_BYTES: usize = 64 * 1024;
 
 const HEADER: &str = "\
 # Meritline theme
@@ -195,81 +193,15 @@ impl Theme {
     }
 
     pub fn parse_over(base: Theme, text: &str) -> Parsed {
-        struct Entry { line: usize, section: String, key: String, value: String, used: bool }
         let mut theme = base;
-        let mut notes: Vec<(usize, String)> = Vec::new();
-        let mut entries: Vec<Entry> = Vec::new();
-        let mut section = String::new();
-        for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                continue;
-            }
-            // `;` starts a comment anywhere; `#` only at the start of a line, since colors use it.
-            let line = line.split(';').next().unwrap_or_default().trim();
-            if let Some(rest) = line.strip_prefix('[') {
-                match rest.strip_suffix(']') {
-                    Some(name) => section = name.trim().to_ascii_lowercase(),
-                    None => notes.push((i + 1, "expected [section]".into())),
-                }
-                continue;
-            }
-            match line.split_once('=') {
-                Some((key, value)) => entries.push(Entry {
-                    line: i + 1,
-                    section: section.clone(),
-                    key: key.trim().to_ascii_lowercase(),
-                    value: unquote(value.trim()).to_owned(),
-                    used: false,
-                }),
-                None => notes.push((i + 1, "expected key = value".into())),
-            }
-        }
-        let mut missing = Vec::new();
-        for mut slot in slots(&mut theme) {
-            let mut seen = false;
-            for e in entries.iter_mut().filter(|e| e.section == slot.section && e.key == slot.key) {
-                if seen {
-                    notes.push((e.line, format!("[{}] {} is set more than once; the last valid value is used", e.section, e.key)));
-                }
-                seen = true;
-                e.used = true;
-                if let Err(why) = slot.value.set(&e.value) {
-                    notes.push((e.line, format!("[{}] {}: {why}", e.section, e.key)));
-                }
-            }
-            if !seen {
-                missing.push(format!("[{}] {}", slot.section, slot.key));
-            }
-        }
-        for e in entries.iter().filter(|e| !e.used) {
-            notes.push((e.line, format!("unknown key [{}] {}", e.section, e.key)));
-        }
-        notes.sort_by_key(|n| n.0);
-        let warnings = notes.into_iter().map(|(line, note)| format!("line {line}: {note}")).collect();
+        let ini::Report { warnings, missing } = ini::apply(text, slots(&mut theme));
         Parsed { theme, warnings, missing }
     }
 
     /// The complete theme as a theme file (every key, with comments): the export format.
     pub fn to_ini(&self) -> String {
         let mut copy = self.clone();
-        let mut out = String::from(HEADER);
-        let mut section = "";
-        for slot in slots(&mut copy) {
-            if slot.section != section {
-                section = slot.section;
-                out.push('\n');
-                if let Some(doc) = section_doc(section) {
-                    let _ = writeln!(out, "# {doc}");
-                }
-                let _ = writeln!(out, "[{section}]");
-            }
-            if !slot.doc.is_empty() {
-                let _ = writeln!(out, "# {}", slot.doc);
-            }
-            let _ = writeln!(out, "{} = {}", slot.key, slot.value.get());
-        }
-        out
+        ini::write(HEADER, slots(&mut copy), section_doc)
     }
 }
 
@@ -285,10 +217,6 @@ fn blank() -> Theme {
     }
 }
 
-fn unquote(v: &str) -> &str {
-    v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v)
-}
-
 fn section_doc(section: &str) -> Option<&'static str> {
     Some(match section {
         "font.title" => "Drawer title",
@@ -299,82 +227,6 @@ fn section_doc(section: &str) -> Option<&'static str> {
         "toast" => "Unlock notification",
         _ => return None,
     })
-}
-
-enum Value<'a> {
-    Text(&'a mut String),
-    Faces(&'a mut String),
-    Color(&'a mut Color),
-    /// A fill's colors: one (solid) or two (gradient).
-    Colors(&'a mut Color, &'a mut Color),
-    Number(&'a mut f32, f32, f32),
-    Weight(&'a mut u16),
-    Flag(&'a mut bool),
-}
-
-impl Value<'_> {
-    fn set(&mut self, s: &str) -> Result<(), String> {
-        match self {
-            Value::Text(t) => {
-                if s.chars().count() > 64 || s.chars().any(char::is_control) {
-                    return Err("expected at most 64 characters".into());
-                }
-                **t = s.to_owned();
-            }
-            Value::Faces(f) => {
-                let faces: Vec<&str> = s.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
-                if faces.is_empty() || faces.len() > 4 || faces.iter().any(|x| x.encode_utf16().count() > 31 || x.chars().any(char::is_control)) {
-                    return Err("expected 1 to 4 comma-separated font names of up to 31 characters".into());
-                }
-                **f = faces.join(", ");
-            }
-            Value::Color(c) => **c = Color::parse(s).ok_or("expected a color such as #RRGGBB, #RRGGBBAA or none")?,
-            Value::Colors(a, b) => match s.split(',').map(Color::parse).collect::<Option<Vec<_>>>().as_deref() {
-                Some(&[c]) => (**a, **b) = (c, c),
-                Some(&[c0, c1]) => (**a, **b) = (c0, c1),
-                _ => return Err("expected a color, or two comma-separated colors for a gradient".into()),
-            },
-            Value::Number(v, lo, hi) => match s.parse::<f32>() {
-                Ok(x) if x.is_finite() && (*lo..=*hi).contains(&x) => **v = x,
-                _ => return Err(format!("expected a number from {lo} to {hi}")),
-            },
-            Value::Weight(w) => match s.parse::<u16>() {
-                Ok(x) if (100..=900).contains(&x) => **w = x,
-                _ => return Err("expected a weight from 100 to 900".into()),
-            },
-            Value::Flag(b) => {
-                **b = match s.to_ascii_lowercase().as_str() {
-                    "yes" | "true" | "on" | "1" => true,
-                    "no" | "false" | "off" | "0" => false,
-                    _ => return Err("expected yes or no".into()),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn get(&self) -> String {
-        match self {
-            Value::Text(s) | Value::Faces(s) => s.to_string(),
-            Value::Color(c) => c.to_hex(),
-            Value::Colors(a, b) if **a == **b => a.to_hex(),
-            Value::Colors(a, b) => format!("{}, {}", a.to_hex(), b.to_hex()),
-            Value::Number(x, ..) => format!("{x}"),
-            Value::Weight(w) => w.to_string(),
-            Value::Flag(f) => if **f { "yes" } else { "no" }.into(),
-        }
-    }
-}
-
-struct Slot<'a> {
-    section: &'static str,
-    key: &'static str,
-    doc: &'static str,
-    value: Value<'a>,
-}
-
-fn slot<'a>(section: &'static str, key: &'static str, doc: &'static str, value: Value<'a>) -> Slot<'a> {
-    Slot { section, key, doc, value }
 }
 
 fn font_slots<'a>(section: &'static str, f: &'a mut Font) -> [Slot<'a>; 4] {

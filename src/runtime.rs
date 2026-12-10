@@ -1,6 +1,7 @@
 //! In the game: hooks the title's libHttpClient import slots to read achievement updates,
 //! keeps the progress file, and shows the toast and the list in topmost windows over the game.
 use crate::draw::{self, Canvas};
+use crate::settings::{Corner, Side};
 use crate::state::{self, Progress};
 use crate::win::*;
 use std::ffi::{c_char, c_void, CStr};
@@ -436,8 +437,49 @@ mod native_pause_tests {
 }
 
 const TOAST_IN: f32 = 0.18;
-const TOAST_HOLD: f32 = 4.5;
 const TOAST_OUT: f32 = 0.22;
+
+/// Top-left of a `w` x `h` toast in `area`, `margin` in from the edges of `corner`. The caller
+/// checks that the toast fits in `area`.
+fn toast_origin(area: RECT, w: i32, h: i32, margin: i32, corner: Corner) -> (i32, i32) {
+    let right = matches!(corner, Corner::TopRight | Corner::BottomRight);
+    let bottom = matches!(corner, Corner::BottomLeft | Corner::BottomRight);
+    let x = if right { (area.right-w-margin).max(area.left) } else { (area.left+margin).min(area.right-w) };
+    let y = if bottom { (area.bottom-h-margin).max(area.top) } else { (area.top+margin).min(area.bottom-h) };
+    (x, y)
+}
+
+/// The client area that a toast uses: without the open drawer, if the toast still fits there.
+fn toast_area(client: RECT, drawer_w: i32, side: Side, toast_w: i32) -> RECT {
+    let mut area = client;
+    match side {
+        Side::Left => area.left += drawer_w,
+        Side::Right => area.right -= drawer_w,
+    }
+    if area.right - area.left >= toast_w { area } else { client }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    #[test]
+    fn toasts_go_to_the_corner_and_avoid_the_open_drawer() {
+        let r = RECT { left: 100, top: 50, right: 1700, bottom: 950 };
+        assert_eq!(toast_origin(r, 420, 92, 24, Corner::TopRight), (1256, 74));
+        assert_eq!(toast_origin(r, 420, 92, 24, Corner::TopLeft), (124, 74));
+        assert_eq!(toast_origin(r, 420, 92, 24, Corner::BottomLeft), (124, 834));
+        assert_eq!(toast_origin(r, 420, 92, 24, Corner::BottomRight), (1256, 834));
+        // A margin larger than the room left keeps the toast inside the area.
+        let small = RECT { left: 0, top: 0, right: 430, bottom: 100 };
+        assert_eq!(toast_origin(small, 420, 92, 24, Corner::BottomRight), (0, 0));
+        assert_eq!(toast_origin(small, 420, 92, 24, Corner::TopLeft), (10, 8));
+        // The open drawer's side is left out, unless the toast would not fit next to it.
+        assert_eq!(toast_area(r, 344, Side::Left, 420), RECT { left: 444, ..r });
+        assert_eq!(toast_area(r, 344, Side::Right, 420), RECT { right: 1356, ..r });
+        assert_eq!(toast_area(r, 1300, Side::Left, 420), r);
+        assert_eq!(toast_area(r, 0, Side::Right, 420), r);
+    }
+}
 
 fn ui(rx: Receiver<(u32, u32)>) {
     log("PORTABLE PREVIEW 0.12 NATIVE PAUSE TEST: startup");
@@ -466,18 +508,20 @@ fn ui(rx: Receiver<(u32, u32)>) {
     let icons = crate::icons::load_all(&state::dir().join("icons"));
     log(&format!("{} icons", icons.iter().filter(|i| i.is_some()).count()));
     let mut themes = crate::theme_store::Themes::open(&state::dir());
+    let mut settings = crate::settings::SettingsFile::open(&state::dir());
     let pad = Pad::new();
     let mut game: HANDLE = std::ptr::null_mut();
     let mut last_find = Instant::now() - Duration::from_secs(10);
     let mut queue: std::collections::VecDeque<usize> = Default::default();
-    let mut toast: Option<(Canvas, Instant, f32)> = None;
+    let mut toast: Option<(Canvas, Instant, f32, f32)> = None; // canvas, start, scale, seconds held
     let mut list_open = false;
     let mut was_open = false;
     let mut owned_pause: Option<PauseState> = None;
     let mut pause_poll = Instant::now();
-    // Explicit opt-out file in the per-user mod directory; no settings changes.
-    let pause_enabled = !state::dir().join("disable-native-pause.txt").exists();
-    log(&format!("pause: experimental native Escape mode enabled={pause_enabled}"));
+    // settings.ini [drawer] pause_game; the older opt-out file still turns the pause off.
+    let pause_opt_out = state::dir().join("disable-native-pause.txt").exists();
+    if pause_opt_out { log("pause: disable-native-pause.txt found; native pause off"); }
+    log(&format!("pause: experimental native Escape mode enabled={}", settings.get().pause_game && !pause_opt_out));
     let mut list_page = 0usize;
     let mut list_dirty = false;
     let mut last_list_rect: Option<(i32,i32,i32,i32)> = None;
@@ -526,8 +570,9 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 log(&format!("LARP interface language: {l:?} (F10 setting / startup language)"));
                 crate::locale::set_ui(l); list_dirty=true;
             }
-            // The selected theme file, or theme.txt, changed on disk.
+            // The selected theme file, theme.txt or settings.ini changed on disk.
             if themes.refresh() { list_dirty = true; }
+            if settings.refresh() { list_dirty = true; }
         }
         if last_stats.elapsed() >= Duration::from_secs(30) {
             last_stats = Instant::now();
@@ -588,7 +633,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
         let b = pad.buttons();
         // Test each controller separately: never synthesize a chord from two devices.
         let pad_down = |mask: u16| focused && (0..4).any(|i| b[i] & mask == mask && prev_pad[i] & mask != mask);
-        let guide_pressed = pad.guide_available && pad_down(PAD_GUIDE);
+        let guide_pressed = settings.get().guide_button && pad.guide_available && pad_down(PAD_GUIDE);
         let fallback_pressed = pad_down(0x2 | 0x100 | 0x200);
         let toggle = guide_pressed || pressed(0) || fallback_pressed;
         if toggle {
@@ -639,9 +684,10 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 let (cw,ch) = ((r.right-r.left) as f32,(r.bottom-r.top) as f32);
                 let (s, height) = draw::drawer_geometry(cw,ch);
                 log(&format!("menu render begin: page={list_page} scale={s}"));
-                if let Some(c) = draw::list(&progress, &icons, list_page, s, height, themes.theme()) {
+                let side = settings.get().side;
+                if let Some(c) = draw::list(&progress, &icons, list_page, s, height, side, themes.theme()) {
                     log("menu render OK; presenting");
-                    let x = r.left;
+                    let x = match side { Side::Left => r.left, Side::Right => (r.right-c.w).max(r.left) };
                     let y = r.top;
                     let ok = layer(list_win, &c, x, y, 255);
                     log(&format!("menu present result={ok}"));
@@ -666,6 +712,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
         // Only request pause after the drawer has been presented successfully.
         // Close/focus loss/render failure all pass through this transition.
         if list_open != was_open {
+            let pause_enabled = settings.get().pause_game && !pause_opt_out;
             if list_open && pause_enabled && focused && rect.is_some() {
                 owned_pause = request_native_pause(game);
             } else if !list_open {
@@ -680,22 +727,24 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 let s = draw::fit_scale((r.right-r.left) as f32,(r.bottom-r.top) as f32,draw::TOAST_W,draw::TOAST_H);
                 if let Some(c) = draw::toast(id, icons.get(id).and_then(|i| i.as_ref()), s, themes.theme()) {
                     log(&format!("toast queued: id={}",id+1));
-                    toast = Some((c, Instant::now(), s));
+                    toast = Some((c, Instant::now(), s, settings.get().seconds));
                     toast_last_frame = None;
-                    unsafe { PlaySoundW(sound_w.as_ptr(), std::ptr::null_mut(), 0x4 | 0x1 | 0x2) };
+                    if settings.get().sound { unsafe { PlaySoundW(sound_w.as_ptr(), std::ptr::null_mut(), 0x4 | 0x1 | 0x2) }; }
                 } else { log("toast render unavailable; progress preserved"); }
             }
         }
-        if let Some((c, t0, s)) = &toast {
-            let t = t0.elapsed().as_secs_f32();
-            let linear = if t < TOAST_IN { t / TOAST_IN } else if t < TOAST_IN + TOAST_HOLD { 1.0 } else { 1.0 - (t - TOAST_IN - TOAST_HOLD) / TOAST_OUT };
+        if let Some((c, t0, s, hold)) = &toast {
+            let (t, hold) = (t0.elapsed().as_secs_f32(), *hold);
+            let linear = if t < TOAST_IN { t / TOAST_IN } else if t < TOAST_IN + hold { 1.0 } else { 1.0 - (t - TOAST_IN - hold) / TOAST_OUT };
             let v = linear.clamp(0.0,1.0);
             let a = v*v*(3.0-2.0*v); // subtle opacity fade only
             match rect {
-                Some(r) if focused && c.w <= r.right-r.left && c.h <= r.bottom-r.top && t < TOAST_IN + TOAST_HOLD + TOAST_OUT => {
+                Some(r) if focused && c.w <= r.right-r.left && c.h <= r.bottom-r.top && t < TOAST_IN + hold + TOAST_OUT => {
                     let margin = (24.0*s).round() as i32;
-                    let x = (r.right-c.w-margin).max(r.left).min(r.right-c.w);
-                    let y = (r.top+margin).min(r.bottom-c.h);
+                    let (cw, ch) = ((r.right-r.left) as f32, (r.bottom-r.top) as f32);
+                    let drawer_w = if list_open { (draw::PANEL_W*draw::drawer_geometry(cw,ch).0).round() as i32 } else { 0 };
+                    let area = toast_area(r, drawer_w, settings.get().side, c.w);
+                    let (x, y) = toast_origin(area, c.w, c.h, margin, settings.get().corner);
                     let frame = (x,y,((a*255.0) as u8).max(1));
                     // During the hold, don't upload the same unchanged bitmap at 60 FPS.
                     if toast_last_frame != Some(frame) {

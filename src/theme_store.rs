@@ -4,7 +4,8 @@
 //!   built-in theme. The theme hotkey writes it, and people can also edit it by hand.
 //!
 //! The active file reloads when it changes, so a theme can be edited while the game runs.
-use crate::theme::{Theme, MAX_BYTES};
+use crate::ini::read;
+use crate::theme::Theme;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -18,16 +19,6 @@ pub fn folder(data: &Path) -> PathBuf {
 
 fn selection_file(data: &Path) -> PathBuf {
     data.join("theme.txt")
-}
-
-/// A theme file's text: at most `MAX_BYTES`, invalid UTF-8 replaced.
-pub fn read(path: &Path) -> io::Result<String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "larger than 64 KiB"));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn theme_files(data: &Path) -> Vec<(String, PathBuf)> {
@@ -287,15 +278,5 @@ mod tests {
         // From an unknown selection, the next theme is the first file.
         themes.select_next().unwrap();
         assert_eq!(themes.name(), Some("Classic"));
-    }
-
-    #[test]
-    fn oversized_files_are_not_read() {
-        let tmp = TempDir::new("oversized");
-        let path = folder(&tmp.0).join("big.ini");
-        std::fs::write(&path, vec![b'#'; MAX_BYTES + 1]).unwrap();
-        assert!(read(&path).is_err());
-        std::fs::write(&path, vec![b'#'; MAX_BYTES]).unwrap();
-        assert!(read(&path).is_ok());
     }
 }

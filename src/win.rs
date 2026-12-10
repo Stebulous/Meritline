@@ -7,7 +7,7 @@ pub type HANDLE = *mut c_void;
 pub struct MODULEINFO { pub base: HANDLE, pub size: u32, pub entry: HANDLE }
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RECT { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
