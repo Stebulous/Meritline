@@ -10,4 +10,7 @@ pub mod locale;
 
 pub mod profile_language;
 
-pub mod ui_language;
+
+pub mod settings;
+
+pub mod prompts;

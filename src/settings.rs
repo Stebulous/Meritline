@@ -1,0 +1,248 @@
+//! Per-user settings in HKCU; no config files. V5 preserves earlier values for rollback.
+use crate::win::{wide, HANDLE};
+use std::ffi::c_void;
+const HKCU: HANDLE = -2147483647isize as HANDLE;
+const PATH: &str = "Software\\Meritline";
+const VALUE: &str = "PreferencesV5";
+const V4_VALUE: &str = "PreferencesV4";
+const V3_VALUE: &str = "PreferencesV3";
+const V2_VALUE: &str = "PreferencesV2";
+const LEGACY_VALUE: &str = "PreferencesV1";
+#[link(name="advapi32")]
+extern "system" {
+    fn RegGetValueW(key: HANDLE, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
+    fn RegCreateKeyExW(key: HANDLE, sub: *const u16, reserved: u32, class: *mut u16, options: u32, access: u32, security: *const c_void, result: *mut HANDLE, disposition: *mut u32) -> i32;
+    fn RegSetValueExW(key: HANDLE, value: *const u16, reserved: u32, ty: u32, data: *const u8, size: u32) -> i32;
+    fn RegCloseKey(key: HANDLE) -> i32;
+}
+pub const CTRL:usize=0x100;
+pub const SHIFT:usize=0x200;
+pub const ALT:usize=0x400;
+pub const DEFAULT_SHORTCUT:usize=CTRL|SHIFT|0x77;
+pub const DEFAULT_SETTINGS_KEY:usize=0x45; // E
+pub const DEFAULT_SETTINGS_PAD:u16=0x0200; // RB
+pub const DEFAULT_ACHIEVEMENTS_KEY:usize=0x51; // Q
+pub const DEFAULT_ACHIEVEMENTS_PAD:u16=0x0100; // LB
+pub fn valid_settings_key(code:usize)->bool {code==0x75 || (code<0x100 && matches!(code,0x30..=0x39|0x41..=0x5a)) || valid_shortcut(code)}
+const LEGACY:[usize;5]=[DEFAULT_SHORTCUT,CTRL|0x7b,0x77,0x78,CTRL|0x77];
+// Only ordinary keyboard keys. Reserve OS shortcuts and Meritline's recovery/test chords.
+pub fn candidate(vk:usize)->bool {matches!(vk,0x30..=0x39|0x41..=0x5a|0x70..=0x87|0x60..=0x69)}
+pub fn valid_shortcut(code:usize)->bool {
+    let vk=code&255; let mods=code&0x700;
+    if code>0x7ff||!candidate(vk){return false;}
+    if mods==0 && !(0x70..=0x87).contains(&vk){return false;}
+    if mods==0 && matches!(vk,0x75|0x79){return false;} // F6 Settings / F10 runtime
+    if (mods&ALT!=0 && vk==0x73) || (mods==(CTRL|SHIFT|ALT) && matches!(vk,0x77|0x54)){return false;}
+    true
+}
+pub fn shortcut_name(code:usize)->String {
+    let mut v=Vec::<String>::new();
+    for (flag,name) in [(CTRL,"Ctrl"),(SHIFT,"Shift"),(ALT,"Alt")] {if code&flag!=0{v.push(name.into());}}
+    let vk=code&255;
+    v.push(match vk {0x70..=0x87=>format!("F{}",vk-0x6f),0x60..=0x69=>format!("Num {}",vk-0x60),_=>char::from_u32(vk as u32).unwrap_or('?').to_string()});
+    v.join(" + ")
+}
+pub fn shortcut_held(code:usize,mods:usize,win:bool,key:impl Fn(i32)->bool)->bool {
+    !win && mods==(code&0x700) && key((code&255) as i32)
+}
+// Normalized digital XInput buttons. Reserved solo navigation keys are allowed in chords.
+pub const GUIDE:u16=0x0400;
+pub const DIGITAL:u16=0xf7ff;
+pub fn valid_controller(mask:u16)->bool {
+    mask & !DIGITAL == 0 && (mask==0 || mask.count_ones()>1 || !matches!(mask,0x1|0x2|0x4|0x8|0x1000|0x2000|0x8000))
+}
+pub fn valid_settings_pad(mask:u16)->bool {mask!=0&&mask&GUIDE==0&&mask.count_ones()<=3&&(mask==0x8000||valid_controller(mask))}
+pub fn pad_conflict(a:u16,b:u16)->bool {a!=0&&b!=0&&(a&b==a||a&b==b)}
+pub fn settings_pad_available(mask:u16,guide:bool)->u16 {if mask&GUIDE!=0&&!guide{0}else{mask}}
+pub fn effective_controller(mask:u16,guide:bool)->u16 {
+    if mask&GUIDE!=0 && !guide {0} else {mask}
+}
+pub fn controller_name(mask:u16)->String {
+    if mask==0 {return tr("Disabled","Desativado").into();}
+    [(GUIDE,"Xbox Guide"),(0x100,"LB"),(0x200,"RB"),(0x10,"Menu"),(0x20,"View"),(0x40,"LS"),(0x80,"RS"),(1,"D-Pad ↑"),(2,"D-Pad ↓"),(4,"D-Pad ←"),(8,"D-Pad →"),(0x1000,"A"),(0x2000,"B"),(0x4000,"X"),(0x8000,"Y")].into_iter().filter_map(|(bit,name)|(mask&bit!=0).then_some(name)).collect::<Vec<_>>().join(" + ")
+}
+pub fn controller_edge(mask:u16,now:[u16;4],prev:[u16;4])->bool {
+    mask!=0 && (0..4).any(|i|now[i]&mask==mask && prev[i]&mask!=mask)
+}
+#[derive(Clone,Copy,Debug,Default)]
+pub struct PadCapture { armed:bool, device:Option<usize>, pub pending:u16 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PadResult { Wait, Save(u16), Invalid, Cancel }
+impl PadCapture {
+    pub fn sample(&mut self,buttons:[u16;4])->PadResult {
+        let buttons=buttons.map(|v|v&DIGITAL);
+        if !self.armed {self.armed=buttons.iter().all(|&v|v==0);return PadResult::Wait;}
+        if let Some(i)=self.device {
+            let mask=buttons[i];
+            if mask==0 {let code=self.pending;self.pending=0;self.device=None;
+                if code==0x2000{return PadResult::Cancel;}
+                return if code!=0&&(valid_controller(code)||valid_settings_pad(code)){PadResult::Save(code)}else{PadResult::Invalid};}
+            if mask.count_ones()>self.pending.count_ones(){self.pending=mask;}
+        } else if let Some(i)=buttons.iter().position(|&v|v!=0){self.device=Some(i);self.pending=buttons[i];}
+        PadResult::Wait
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preferences { pub controller: u16, pub shortcut: usize, pub settings_pad:u16, pub settings_key:usize, pub achievements_pad:u16, pub achievements_key:usize, pub ps_prompts:bool, pub pause: bool, pub notifications: bool, pub sound: bool, pub volume: usize, pub scale: usize, pub opacity: usize }
+impl Default for Preferences {
+    fn default() -> Self { Self { controller:GUIDE, shortcut:DEFAULT_SHORTCUT, settings_pad:DEFAULT_SETTINGS_PAD, settings_key:DEFAULT_SETTINGS_KEY, achievements_pad:DEFAULT_ACHIEVEMENTS_PAD, achievements_key:DEFAULT_ACHIEVEMENTS_KEY, ps_prompts:false, pause:true, notifications:true, sound:true, volume:4, scale:5, opacity:4 } }
+}
+impl Preferences {
+    // New registry value; migrate V1 on read and preserve it for rollback. No new files.
+    fn pack(self) -> u64 { 0x4f00000000000000 | (self.controller as u64)<<24 | (self.pause as u64)<<1 | (self.notifications as u64)<<2 | (self.sound as u64)<<3 | (self.volume as u64)<<4 | (self.scale as u64)<<7 | (self.opacity as u64)<<10 | (self.shortcut as u64)<<13 }
+    fn unpack(n:u64)->Option<Self> {
+        let mut p=Self {controller:if n&1!=0 {GUIDE}else{0},pause:n&2!=0,notifications:n&4!=0,sound:n&8!=0,..Self::default()};
+        if n>>16==0x4d01 {
+            p.shortcut=*LEGACY.get(((n>>4)&7) as usize)?;
+            p.volume=((n>>7)&7) as usize;p.scale=((n>>10)&7) as usize;p.opacity=((n>>13)&7) as usize;
+        } else if n>>24==0x4e || n>>56==0x4f {
+            if n>>56==0x4f {p.controller=((n>>24)&0xffff) as u16;}
+            p.shortcut=((n>>13)&0x7ff) as usize;
+            p.volume=((n>>4)&7) as usize;p.scale=((n>>7)&7) as usize;p.opacity=((n>>10)&7) as usize;
+        } else {return None;}
+        (valid_shortcut(p.shortcut)&&valid_controller(p.controller)&&p.volume<=4&&p.scale<=5&&p.opacity<=4).then_some(p)
+    }
+    pub fn shortcuts_valid(self)->bool {
+        let keys=[self.shortcut,self.settings_key,self.achievements_key];
+        if !valid_shortcut(keys[0])||!valid_settings_key(keys[1])||!valid_settings_key(keys[2])||keys[0]==keys[1]||keys[0]==keys[2]||keys[1]==keys[2]{return false;}
+        let r=self.settings_pad;let l=self.achievements_pad;
+        valid_controller(self.controller)&&valid_settings_pad(r)&&valid_settings_pad(l)
+        &&!pad_conflict(r,l)&&!pad_conflict(self.controller,r)&&!pad_conflict(self.controller,l)
+        &&!pad_conflict(effective_controller(self.controller,false),r)&&!pad_conflict(effective_controller(self.controller,false),l)
+    }
+    // Preserve open/close binds and other preferences. Default old Y/F6 becomes RB/E;
+    // custom old toggle is retained as the new Settings destination when possible.
+    fn migrate_nav(mut self)->Self {
+        if self.settings_pad==0x8000 {self.settings_pad=DEFAULT_SETTINGS_PAD;}
+        if self.settings_key==0x75 {self.settings_key=DEFAULT_SETTINGS_KEY;}
+        let mut p=self;
+        for r in [self.settings_pad,DEFAULT_SETTINGS_PAD,0x8000,0x4000,0x40,0x80,0x10,0x20] {
+            for l in [DEFAULT_ACHIEVEMENTS_PAD,0x4000,0x40,0x80,0x10,0x20,0x8000,0x200] {
+                for rk in [self.settings_key,DEFAULT_SETTINGS_KEY,0x75,0x78] {
+                    for lk in [DEFAULT_ACHIEVEMENTS_KEY,0x52,0x54,0x76] {
+                        p.settings_pad=r;p.achievements_pad=l;p.settings_key=rk;p.achievements_key=lk;
+                        if p.shortcuts_valid(){return p;}
+                    }
+                }
+            }
+        }
+        Self{controller:GUIDE,shortcut:DEFAULT_SHORTCUT,settings_pad:DEFAULT_SETTINGS_PAD,settings_key:DEFAULT_SETTINGS_KEY,achievements_pad:DEFAULT_ACHIEVEMENTS_PAD,achievements_key:DEFAULT_ACHIEVEMENTS_KEY,..self}
+    }
+    fn pack_v4(self)->[u8;16] {
+        let mut out=[0u8;16];out[..8].copy_from_slice(&self.pack().to_le_bytes());
+        let nav=0x4f06000000000000u64|((self.settings_pad as u64)<<16)|(self.settings_key as u64);
+        out[8..].copy_from_slice(&nav.to_le_bytes());out
+    }
+    fn unpack_v4(bytes:[u8;16])->Option<Self> {
+        let mut p=Self::unpack(u64::from_le_bytes(bytes[..8].try_into().ok()?))?;
+        let nav=u64::from_le_bytes(bytes[8..].try_into().ok()?);
+        if nav>>48!=0x4f06{return None;}
+        p.settings_pad=((nav>>16)&0xffff) as u16;p.settings_key=(nav&0xffff) as usize;
+        Some(p)
+    }
+    fn pack_v5(self)->[u8;24] {
+        let mut b=[0u8;24];b[..16].copy_from_slice(&self.pack_v4());
+        let nav=0x4f07000000000000u64|((self.ps_prompts as u64)<<32)|((self.achievements_pad as u64)<<16)|self.achievements_key as u64;
+        b[16..].copy_from_slice(&nav.to_le_bytes());b
+    }
+    fn unpack_v5(b:[u8;24])->Option<Self>{
+        let mut p=Self::unpack_v4(b[..16].try_into().ok()?)?;
+        let n=u64::from_le_bytes(b[16..].try_into().ok()?);
+        if n>>48!=0x4f07{return None;}
+        p.achievements_key=(n&0xffff) as usize;p.achievements_pad=((n>>16)&0xffff) as u16;p.ps_prompts=n&(1<<32)!=0;
+        p.shortcuts_valid().then_some(p)
+    }
+    pub fn load()->Self {
+        let mut data=[0u8;24];let mut size=24u32;
+        let status=unsafe{RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(VALUE).as_ptr(),0x8,std::ptr::null_mut(),data.as_mut_ptr().cast(),&mut size)};
+        if status==0&&size==24 {if let Some(p)=Self::unpack_v5(data){return p;}}
+        let mut old=[0u8;16];let mut size=16u32;
+        let status=unsafe{RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(V4_VALUE).as_ptr(),0x8,std::ptr::null_mut(),old.as_mut_ptr().cast(),&mut size)};
+        if status==0&&size==16 {if let Some(p)=Self::unpack_v4(old){return p.migrate_nav();}}
+        for value in [V3_VALUE,V2_VALUE,LEGACY_VALUE] {
+            let mut n=0u64; let expected=if value==V3_VALUE{8}else{4}; let mut bytes=expected;
+            let flags=if value==V3_VALUE{0x40}else{0x10};
+            let status=unsafe {RegGetValueW(HKCU,wide(PATH).as_ptr(),wide(value).as_ptr(),flags,std::ptr::null_mut(),(&mut n as *mut u64).cast(),&mut bytes)};
+            if status==0 && bytes==expected {if let Some(p)=Self::unpack(n){return p.migrate_nav();}}
+        }
+        Self::default()
+    }
+    pub fn save(self)->bool {
+        if !self.shortcuts_valid(){return false;}
+        let mut key=std::ptr::null_mut();
+        unsafe {
+            if RegCreateKeyExW(HKCU,wide(PATH).as_ptr(),0,std::ptr::null_mut(),0,2,std::ptr::null(),&mut key,std::ptr::null_mut())!=0 {return false;}
+            let n=self.pack_v5(); let ok=RegSetValueExW(key,wide(VALUE).as_ptr(),0,3,n.as_ptr(),24)==0;
+            RegCloseKey(key); ok
+        }
+    }
+    pub fn scale_pct(self)->usize {75+self.scale*5}
+    pub fn opacity_pct(self)->usize {60+self.opacity*10}
+    pub fn volume_pct(self)->usize {self.volume*25}
+    pub fn change(&mut self, tab:usize,row:usize,dir:i32) {
+        let step=|v:usize,max:usize| (v as i32+dir).clamp(0,max as i32) as usize;
+        match (tab,row) {
+            (0,0)=>{}, // controller capture is explicit
+            (0,1)=>{}, // capture is an explicit action, not a selector
+            (1,0)=>self.pause=!self.pause,(1,1)=>self.notifications=!self.notifications,(1,2)=>self.sound=!self.sound,(1,3)=>self.volume=step(self.volume,4),
+            (2,0)=>self.scale=step(self.scale,5),(2,1)=>self.opacity=step(self.opacity,4),
+            (_,r) if r==rows(tab)-1=>*self=Self::default(), _=>{}
+        }
+    }
+}
+pub fn rows(tab:usize)->usize {match tab {0=>3,1=>5,_=>3}}
+pub fn tr(en:&'static str,_br:&'static str)->&'static str {crate::locale::interface(en)}
+// Hierarchical menu. Root = 0; categories = 1..=4.
+pub const ROOT:usize=0;
+pub const ROW_Y:f32=122.0;
+pub const ROW_H:f32=68.0;
+pub fn row_y(page:usize)->f32 {if page==ROOT{122.0}else{ROW_Y}}
+// Keep the render and pointer hit areas in the same coordinate system.
+pub fn row_top(page:usize,row:usize)->f32 {
+    if page==1 {
+        if row<6 {ROW_Y+(row/2) as f32*110.0+24.0+(row%2) as f32*38.0}
+        else {ROW_Y+330.0+(row-6) as f32*ROW_H}
+    } else {row_y(page)+row as f32*ROW_H}
+}
+pub fn row_height(page:usize,row:usize)->f32 {if page==1&&row<6{38.0}else{ROW_H}}
+pub fn row_at(page:usize,y:f32)->Option<usize> {
+    (0..page_rows(page)).find(|&r| (row_top(page,r)..row_top(page,r)+row_height(page,r)).contains(&y))
+}
+pub fn rows_end(page:usize)->f32 {let n=page_rows(page);if n==0{row_y(page)}else{row_top(page,n-1)+row_height(page,n-1)}}
+pub fn page_rows(page:usize)->usize {match page {0=>4,1=>9,2=>5,3=>3,4=>2,_=>0}}
+pub fn title(page:usize)->&'static str {match page {1=>tr("Controls","Controles"),2=>tr("Notifications","Notificações"),3=>tr("Interface","Interface"),4=>tr("Gameplay","Jogabilidade"),_=>tr("Settings","Configurações")}}
+impl Preferences {
+    pub fn change_page(&mut self,page:usize,row:usize,dir:i32) {
+        match (page,row) {
+            (1,6)=>{self.ps_prompts=!self.ps_prompts;},
+            (1,7)=>{let mut next=*self;next.controller=if self.controller==0{GUIDE}else{0};if next.shortcuts_valid(){*self=next;}},
+            (1,8)=>{let d=Self::default();self.controller=d.controller;self.shortcut=d.shortcut;self.settings_pad=d.settings_pad;self.settings_key=d.settings_key;self.achievements_pad=d.achievements_pad;self.achievements_key=d.achievements_key;self.ps_prompts=false;},
+            (2,4)=>{self.notifications=true;self.sound=true;self.volume=4;},
+            (3,2)=>{self.scale=5;self.opacity=4;},
+            (4,1)=>self.pause=true,
+            (2,0..=2)=>self.change(1,row+1,dir),
+            (3,0..=1)=>self.change(2,row,dir),
+            (4,0)=>self.change(1,0,dir),
+            _=>{}
+        }
+    }
+}
+#[cfg(test)] mod tests { use super::*;
+    #[test] fn roundtrip(){let mut p=Preferences::default(); for i in 0..5 {p.shortcut=LEGACY[i];p.volume=i;p.opacity=i;assert_eq!(Preferences::unpack(p.pack()),Some(p));}assert!(Preferences::unpack(0).is_none());}
+    #[test] fn legacy(){let n=0x4d010000u64|15|(1<<4)|(4<<7)|(5<<10)|(4<<13);let p=Preferences::unpack(n).unwrap();assert_eq!(p.shortcut,CTRL|0x7b);assert_eq!(p.scale,5);assert!(p.pause);}
+    #[test] fn shortcuts(){assert!(valid_shortcut(CTRL|0x7b));assert!(valid_shortcut(0x78));assert!(valid_shortcut(CTRL|SHIFT|0x4b));assert!(!valid_shortcut(ALT|0x73));assert!(!valid_shortcut(CTRL|SHIFT|ALT|0x77));assert!(!valid_shortcut(0x75));assert_eq!(shortcut_name(CTRL|0x7b),"Ctrl + F12");assert!(shortcut_held(CTRL|0x7b,CTRL,false,|k|k==0x7b));}
+    #[test] fn hierarchical_mapping(){let mut p=Preferences::default();p.change_page(1,1,1);assert_eq!(p.shortcut,DEFAULT_SHORTCUT);p.change_page(2,0,1);assert!(!p.notifications);p.change_page(4,0,1);assert!(!p.pause);let old=p;p.change_page(0,4,1);p.change_page(2,3,1);assert_eq!(p,old);assert_eq!(page_rows(0),4);assert_eq!(page_rows(2),5);}
+    #[test] fn controller_capture() {let mut c=PadCapture::default();assert_eq!(c.sample([0x1000,0,0,0]),PadResult::Wait);c.sample([0;4]);c.sample([0x100,0x200,0,0]);c.sample([0x300,0,0,0]);assert_eq!(c.sample([0;4]),PadResult::Save(0x300));assert!(!controller_edge(0x300,[0x100,0x200,0,0],[0;4]));assert!(!controller_edge(0,[0;4],[0;4]));assert_eq!(effective_controller(GUIDE,false),0);assert_eq!(effective_controller(0,false),0);}
+    #[test] fn v2_migration_and_v3(){let legacy=0x4e000000u64|1|2|4|8|(4<<4)|(5<<7)|(4<<10)|((DEFAULT_SHORTCUT as u64)<<13);let mut p=Preferences::unpack(legacy).unwrap();assert_eq!(p.controller,GUIDE);assert_eq!(Preferences::unpack(legacy&!1).unwrap().controller,0);p.controller=0x300;assert_eq!(Preferences::unpack(p.pack()),Some(p));}
+    #[test] fn nav_bindings(){let mut p=Preferences::default();assert!(p.shortcuts_valid());p.settings_key=CTRL|0x7b;p.settings_pad=0x4000;p.ps_prompts=true;assert_eq!(Preferences::unpack_v5(p.pack_v5()),Some(p));p.shortcut=p.settings_key;assert!(!p.shortcuts_valid());p.shortcut=DEFAULT_SHORTCUT;p.settings_pad=GUIDE;assert!(!p.shortcuts_valid());p.settings_pad=0x300;assert!(!p.shortcuts_valid());p.settings_pad=0x200;p.controller=0;assert!(p.shortcuts_valid());}
+    #[test] fn old_nav_migrates(){let mut p=Preferences::default();p.settings_pad=0x8000;p.settings_key=0x75;p.volume=2;let q=Preferences::unpack_v4(p.pack_v4()).unwrap().migrate_nav();assert_eq!(q.settings_pad,DEFAULT_SETTINGS_PAD);assert_eq!(q.settings_key,DEFAULT_SETTINGS_KEY);assert_eq!(q.volume,2);assert!(q.shortcuts_valid());}
+    #[test] fn grouped_controls_hit_areas(){
+        for page in 0..=4 {for row in 0..page_rows(page) {
+            let y=row_top(page,row);assert_eq!(row_at(page,y+1.0),Some(row));
+            assert_eq!(row_at(page,y+row_height(page,row)-1.0),Some(row));
+            if row+1<page_rows(page){assert!(y+row_height(page,row)<=row_top(page,row+1));}
+        }assert!(rows_end(page)<1000.0);}
+        for group in 0..3 {assert_eq!(row_at(1,ROW_Y+group as f32*110.0+10.0),None);}
+    }
+    #[test] fn bounds_and_reset(){let mut p=Preferences::default();p.change(2,0,1);assert_eq!(p.scale,5);p.change(1,4,1);assert_eq!(p,Preferences::default());}
+}

@@ -1,16 +1,29 @@
-//! Two independent languages: saved title profile for entries; LARP F10 for interface.
+//! One language for all player-facing text, resolved from the saved game profile.
 use std::sync::atomic::{AtomicU8, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Locale { Unknown=0, Pt=1, En=2, Ru=3, Es=4, Fr=5, De=6, It=7, Pl=8, Ko=9, ZhCn=10, ZhTw=11, Ja=12, PtPt=13, Tr=14 }
 const ALL: [Locale; 15] = [Locale::Unknown,Locale::Pt,Locale::En,Locale::Ru,Locale::Es,Locale::Fr,Locale::De,Locale::It,Locale::Pl,Locale::Ko,Locale::ZhCn,Locale::ZhTw,Locale::Ja,Locale::PtPt,Locale::Tr];
 static GAME: AtomicU8=AtomicU8::new(0);
-static UI: AtomicU8=AtomicU8::new(2);
 fn get(a:&AtomicU8)->Locale { ALL.get(a.load(Ordering::Relaxed) as usize).copied().unwrap_or(Locale::Unknown) }
-pub fn active()->Locale { get(&GAME) }
+pub fn active()->Locale { match get(&GAME) { Locale::Unknown=>Locale::En, l=>l } }
 pub fn set(l:Locale){ GAME.store(l as u8, Ordering::Relaxed); }
-pub fn ui()->Locale { get(&UI) }
-pub fn set_ui(l:Locale){ UI.store(l as u8, Ordering::Relaxed); }
+pub fn ui()->Locale { active() }
+
+const INTERFACE: &str = include_str!("interface_catalog.tsv");
+fn column(l:Locale)->usize { match l {
+    Locale::En|Locale::Unknown=>0, Locale::Pt=>1, Locale::PtPt=>2, Locale::Ru=>3,
+    Locale::Es=>4, Locale::Fr=>5, Locale::De=>6, Locale::It=>7, Locale::Pl=>8,
+    Locale::Ko=>9, Locale::ZhCn=>10, Locale::ZhTw=>11, Locale::Ja=>12, Locale::Tr=>13,
+} }
+pub fn interface_for(l:Locale,key:&'static str)->&'static str {
+    INTERFACE.lines().skip(1).find_map(|line| {
+        let mut fields=line.split('|');
+        if fields.next()?!=key{return None;}
+        if column(l)==0 {Some(key)} else {fields.nth(column(l)-1)}
+    }).unwrap_or(key)
+}
+pub fn interface(key:&'static str)->&'static str { interface_for(active(),key) }
 // pt/en are confirmed in the title's saved profile. Remaining aliases are candidates,
 // derived from language tags, not measured title profiles. Unknown hashes stay neutral.
 pub const TAGS: &[(Locale,&[&str])] = &[
@@ -59,7 +72,8 @@ pub fn entry(id:usize)->(String,u32,String) {
 pub enum Word { Title, All, Unlocked }
 pub fn text(w:Word)->&'static str {
     let a=match ui() {
-        Locale::Pt|Locale::PtPt=>["Conquistas","Todas as conquistas","Conquista desbloqueada"],
+        Locale::Pt=>["Conquistas","Todas as conquistas","Conquista desbloqueada"],
+        Locale::PtPt=>["Conquistas","Todas as conquistas","Conquista desbloqueada"],
         Locale::Ru=>["Достижения","Все достижения","Достижение разблокировано"],
         Locale::Es=>["Logros","Todos los logros","Logro desbloqueado"],
         Locale::Fr=>["Succès","Tous les succès","Succès déverrouillé"],
@@ -78,6 +92,20 @@ pub fn text(w:Word)->&'static str {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+    #[test]
+    fn complete_interface_catalog() {
+        let mut seen=std::collections::HashSet::new();
+        for line in INTERFACE.lines().skip(1) {
+            let cols:Vec<_>=line.split('|').collect();
+            assert_eq!(cols.len(),14); assert!(cols.iter().all(|x| !x.is_empty()));
+            let key=cols[0]; assert!(seen.insert(key));
+            for l in ALL { assert_eq!(interface_for(l,key),cols[column(l)]); }
+        }
+        assert_eq!(seen.len(),48);
+        assert_eq!(interface_for(Locale::Pt,"Settings"),"Configurações");
+        assert_eq!(interface_for(Locale::PtPt,"Settings"),"Definições");
+        assert_eq!(interface_for(Locale::Ja,"Settings"),"設定");
+    }
     #[test]
     fn complete_catalogs() {
         for l in ALL {

@@ -1,6 +1,8 @@
 //! In the game: hooks the title's libHttpClient import slots to read achievement updates,
 //! keeps the progress file, and shows the toast and the list in topmost windows over the game.
 use crate::draw::{self, Canvas};
+#[path="input_lock.rs"]
+mod input_lock;
 use crate::state::{self, Progress};
 use crate::win::*;
 use std::ffi::{c_char, c_void, CStr};
@@ -187,6 +189,9 @@ unsafe fn install_hooks() {
     // No pause data is modified. The installer also checks the original game SHA256.
     if image.name == KNOWN_IMAGES[1] && image.size == 184995840 {
         PAUSE_BASE.store(image.base, Ordering::Release);
+        log("pause: verified mapped game image; native state reader enabled");
+    } else {
+        log("pause: mapped game image not supported by native state reader");
     }
 }
 
@@ -204,8 +209,13 @@ mod image_tests {
 // ---- windows over the game ----
 
 static mut OURS: [usize; 2] = [0; 2];
+static MOUSE_CLICK: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "system" fn wndproc(h: HANDLE, m: u32, w: usize, l: isize) -> isize {
+    if m == 0x21 { return 3; } // WM_MOUSEACTIVATE / MA_NOACTIVATE
+    if m == 0x0201 && h as usize == (*std::ptr::addr_of!(OURS))[1] {
+        MOUSE_CLICK.store((l as u32 as usize)+1,Ordering::Relaxed); return 0;
+    }
     DefWindowProcW(h, m, w, l)
 }
 
@@ -257,16 +267,16 @@ fn layer(win: HANDLE, c: &Canvas, x: i32, y: i32, alpha: u8) -> bool {
     }
 }
 
-fn new_window(class: &[u16]) -> HANDLE {
-    // layered | transparent (clicks pass) | topmost | toolwindow | noactivate
+fn new_window(class: &[u16], interactive: bool) -> HANDLE {
+    // Toast passes clicks through; sidebar receives mouse clicks without activation.
     unsafe {
-        CreateWindowExW(0x80000 | 0x20 | 0x8 | 0x80 | 0x0800_0000, class.as_ptr(), class.as_ptr(), 0x8000_0000,
+        CreateWindowExW(0x80000 | (if interactive {0} else {0x20}) | 0x8 | 0x80 | 0x0800_0000, class.as_ptr(), class.as_ptr(), 0x8000_0000,
             0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null_mut())
     }
 }
 
 /// An Xbox-like two-note chime (synthesised), as an in-memory WAV.
-fn chime() -> Vec<u8> {
+fn chime(volume: f32) -> Vec<u8> {
     let rate = 44100u32;
     let n = (rate as f32 * 1.1) as usize;
     let mut pcm = Vec::with_capacity(n * 2);
@@ -278,7 +288,7 @@ fn chime() -> Vec<u8> {
             let env = (u / 0.006).min(1.0) * (-u / 0.28).exp();
             env * ((std::f32::consts::TAU * f * u).sin() + 0.3 * (std::f32::consts::TAU * 2.0 * f * u).sin())
         };
-        let v = 0.22 * (note(0.0, 987.8) + note(0.11, 1318.5));
+        let v = 0.22 * volume * (note(0.0, 987.8) + note(0.11, 1318.5));
         pcm.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32000.0) as i16).to_le_bytes());
     }
     let mut w = Vec::new();
@@ -318,7 +328,7 @@ impl Pad {
             let guide_available = !extended.is_null();
             let f = if guide_available { extended } else { GetProcAddress(m, b"XInputGetState\0".as_ptr()) };
             log(if guide_available { "controller: XInputGetStateEx ordinal 100 available; Guide enabled" }
-                else { "controller: Guide API unavailable; standard XInput / fallback chord" });
+                else { "controller: Guide API unavailable; standard XInput / keyboard fallback" });
             Pad { get: (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, GetPadState>(f)), guide_available }
         }
     }
@@ -371,13 +381,15 @@ fn escape_pulse(game: HANDLE, expected: PauseState) -> bool {
     // be released, and never send input if focus or native state has changed.
     let start = Instant::now();
     loop {
-        if !game_focused(game) { return false; }
+        if !game_focused(game) { log("pause: focus lost before Escape"); return false; }
         let held = [0x10,0x11,0x12,0x5b,0x5c,0x1b].iter().any(|&k| unsafe { GetAsyncKeyState(k) } as u16 & 0x8000 != 0);
         if !held { break; }
-        if start.elapsed() > Duration::from_millis(1500) { return false; }
+        if start.elapsed() > Duration::from_millis(1500) { log("pause: modifiers or Escape still held; request cancelled"); return false; }
         std::thread::sleep(Duration::from_millis(20));
     }
-    if !game_focused(game) || pause_state() != Some(expected) { return false; }
+    if !game_focused(game) { log("pause: focus lost before injection"); return false; }
+    let current=pause_state();
+    if current != Some(expected) { log(&format!("pause: native state changed before Escape; expected={expected:?} current={current:?}")); return false; }
     // Initialize the full union, including the unused bytes.
     let send = |flags| {
         let mut data = INPUTDATA { alignment_and_size: [0; 4] };
@@ -385,15 +397,19 @@ fn escape_pulse(game: HANDLE, expected: PauseState) -> bool {
         let input = INPUT { kind: 1, data };
         (unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) }) == 1
     };
-    if !send(0) { return false; }
+    // The host gate is released for this entire transition, as in Preview 1.
+    if !send(0) { log("pause: SendInput Escape down failed"); return false; }
+    log("pause: SendInput Escape down accepted");
     std::thread::sleep(Duration::from_millis(100));
     // Always release a key we pressed, even if focus was lost.
-    if !send(2) { let _ = send(2); return false; }
+    if !send(2) { let _ = send(2); log("pause: SendInput Escape up failed"); return false; }
+    log("pause: SendInput Escape up accepted");
     true
 }
 fn request_native_pause(game: HANDLE) -> Option<PauseState> {
     let Some(before) = pause_state() else { log("pause: unsupported or unreadable native state; no input sent"); return None; };
-    if !before.running() { log("pause: existing menu/pause or no gameplay; no input sent"); return None; }
+    log(&format!("pause: opening state={before:?}"));
+    if !before.running() { log(&format!("pause: existing menu/pause or no gameplay; no input sent; state={before:?}")); return None; }
     if !escape_pulse(game,before) { log("pause: Escape request skipped/failed"); return None; }
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(1200) && game_focused(game) {
@@ -405,12 +421,12 @@ fn request_native_pause(game: HANDLE) -> Option<PauseState> {
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    log("pause: native pause not confirmed; no automatic resume");
+    log(&format!("pause: native pause not confirmed; no automatic resume; state={:?}",pause_state()));
     None
 }
 fn release_native_pause(game: HANDLE, owned: PauseState) {
-    // B may have already resumed the native menu. Wait briefly, then only
-    // send Escape if we still see the same pause and the game owns focus.
+    // Gate is released by the caller before the native Escape transaction.
+    // Resume only if the original owned native pause is still present.
     std::thread::sleep(Duration::from_millis(180));
     if !game_focused(game) { log("pause: focus lost; resume manually"); return; }
     let Some(p) = pause_state() else { log("pause: state unavailable; resume manually"); return; };
@@ -440,15 +456,15 @@ const TOAST_HOLD: f32 = 4.5;
 const TOAST_OUT: f32 = 0.22;
 
 fn ui(rx: Receiver<(u32, u32)>) {
-    log("PORTABLE PREVIEW 0.12 NATIVE PAUSE TEST: startup");
+    log("MERITLINE 1.1.0 PREVIEW 10 GAME LOCALIZATION: startup");
     log("toast preview hotkey: Ctrl+Shift+Alt+T (visual/audio only; panel may be open)");
     let class = wide("VictoryAchievements");
     let wc = WNDCLASSW { style: 0, wndproc, cls_extra: 0, wnd_extra: 0, instance: unsafe { GetModuleHandleW(std::ptr::null()) },
         icon: std::ptr::null_mut(), cursor: std::ptr::null_mut(), background: std::ptr::null_mut(),
         menu_name: std::ptr::null(), class_name: class.as_ptr() };
     unsafe { RegisterClassW(&wc) };
-    let toast_win = new_window(&class);
-    let list_win = new_window(&class);
+    let toast_win = new_window(&class, false);
+    let list_win = new_window(&class, true);
     unsafe { OURS = [toast_win as usize, list_win as usize] };
     log(&format!("overlay windows: toast={} list={}", !toast_win.is_null(), !list_win.is_null()));
 
@@ -459,32 +475,46 @@ fn ui(rx: Receiver<(u32, u32)>) {
     log(&format!("loaded {n} unlocked, {score} G{}", if first_run { " (first run: no prior local progress; origin of events not yet known)" } else { "" }));
     let mut save_pending = false;
     let mut save_retry = Instant::now();
-    let sound = chime();
-    let sound_w: Vec<u16> = sound.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+    // Keep every asynchronous SND_MEMORY buffer alive for the entire UI thread.
+    let sound_w: [Vec<u16>;5] = std::array::from_fn(|i| chime(i as f32/4.0).chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect());
 
     let icons = crate::icons::load_all(&state::dir().join("icons"));
     log(&format!("{} icons", icons.iter().filter(|i| i.is_some()).count()));
     let pad = Pad::new();
+    if cfg!(feature="diagnostic-no-input-lock") {
+        log("input lock: diagnostic build; no hooks installed");
+    } else { unsafe { input_lock::install(); } }
     let mut game: HANDLE = std::ptr::null_mut();
     let mut last_find = Instant::now() - Duration::from_secs(10);
-    let mut queue: std::collections::VecDeque<usize> = Default::default();
+    let mut queue: std::collections::VecDeque<(usize,bool)> = Default::default();
     let mut toast: Option<(Canvas, Instant, f32)> = None;
     let mut list_open = false;
     let mut was_open = false;
+    let mut release_deadline: Option<Instant> = None;
     let mut owned_pause: Option<PauseState> = None;
     let mut pause_poll = Instant::now();
-    // Explicit opt-out file in the per-user mod directory; no settings changes.
-    let pause_enabled = !state::dir().join("disable-native-pause.txt").exists();
-    log(&format!("pause: experimental native Escape mode enabled={pause_enabled}"));
+    let mut prefs = crate::settings::Preferences::load();
+    let mut prefs_saved = true;
+    let mut settings_open = false;
+    let mut settings_page = 0usize;
+    let mut settings_row = 0usize;
+    log(&format!("settings loaded: {prefs:?}"));
     let mut list_page = 0usize;
     let mut list_dirty = false;
     let mut last_list_rect: Option<(i32,i32,i32,i32)> = None;
     let mut toast_last_frame: Option<(i32,i32,u8)> = None;
-    let mut prev_keys = [false; 4];
+    let mut prev_keys = [false; 18];
+    let mut prev_settings_key=false;
+    let mut capture_settings=0usize;
+    let mut prev_achievements_key=false;
+    let mut prev_shortcut=false;
+    // Wait for a clean release before recording a chord, then save on release.
+    let mut capture:Option<(Instant,bool,Option<usize>)>=None;
+    let mut capture_error=false;
+    let mut pad_capture:Option<(Instant,crate::settings::PadCapture)>=None;
+    let mut controller_hint=false;
     let mut prev_pad = [0u16;4];
     let mut last_locale = Instant::now() - Duration::from_secs(5);
-    let mut last_ui_locale = Instant::now() - Duration::from_secs(1);
-    let mut previous_ui_read = None;
     let mut previous_locale_read: Option<Option<(crate::locale::Locale,u32)>> = None;
     log("title language: reading native SettingsProfileSettings; no Windows/LARP fallback");
     let mut last_stats = Instant::now();
@@ -514,16 +544,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 }
             }
             // A temporary read failure during a profile write does not erase the last known language.
-            if let Some((l,_))=reading { if l != crate::locale::active() { crate::locale::set(l); list_dirty = true; } }
-        }
-        if last_ui_locale.elapsed() >= Duration::from_secs(1) {
-            last_ui_locale=Instant::now();
-            let l=crate::ui_language::read();
-            if previous_ui_read != Some(l) {
-                previous_ui_read=Some(l);
-                log(&format!("LARP interface language: {l:?} (F10 setting / startup language)"));
-                crate::locale::set_ui(l); list_dirty=true;
-            }
+            if let Some((l,_))=reading { if l != crate::locale::Locale::Unknown && l != crate::locale::active() { crate::locale::set(l); list_dirty = true; } }
         }
         if last_stats.elapsed() >= Duration::from_secs(30) {
             last_stats = Instant::now();
@@ -546,7 +567,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
             if updated { log(&format!("achievement event: id={id} percent={pct}")); }
             if newly {
                 log(&format!("unlocked id={id}; first observed locally (new vs historical not distinguishable)"));
-                queue.push_back(id as usize - 1);
+                if prefs.notifications { queue.push_back((id as usize - 1,false)); }
             }
         }
         if changed { save_pending = true; list_dirty = true; }
@@ -575,57 +596,166 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 }
             }
         }
-        // input: Guide / Ctrl+Shift+F8 / fallback LB+RB+d-pad down toggle; PgUp/PgDn or d-pad page
+        // Native UI input, independently edge-triggered for each controller/key chord.
         let key = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
-        let keys = [focused && key(0x11) && key(0x10) && key(0x77), focused && key(0x21), focused && key(0x22), focused && key(0x11) && key(0x10) && key(0x12) && key(0x54)];
-        let pressed = |i: usize| keys[i] && !prev_keys[i];
+        let ctrl=key(0x11); let shift=key(0x10); let alt=key(0x12); let win=key(0x5b)||key(0x5c);
+        let keys = [ctrl&&shift&&!alt&&!win&&key(0x77),key(0x21),key(0x22),ctrl&&shift&&alt&&key(0x54),
+            ctrl&&!shift&&!alt&&!win&&key(0x7b),!ctrl&&!shift&&!alt&&!win&&key(0x77),!ctrl&&!shift&&!alt&&!win&&key(0x78),ctrl&&!shift&&!alt&&!win&&key(0x77),
+            key(0x75),key(0x26),key(0x28),key(0x25),key(0x27),key(0x0d),key(0x09),ctrl&&shift&&alt&&!win&&key(0x77),key(0x1b),key(0x08)];
+        let pressed = |i: usize| focused && keys[i] && !prev_keys[i];
         let b = pad.buttons();
-        // Test each controller separately: never synthesize a chord from two devices.
-        let pad_down = |mask: u16| focused && (0..4).any(|i| b[i] & mask == mask && prev_pad[i] & mask != mask);
-        let guide_pressed = pad.guide_available && pad_down(PAD_GUIDE);
-        let fallback_pressed = pad_down(0x2 | 0x100 | 0x200);
-        let toggle = guide_pressed || pressed(0) || fallback_pressed;
-        if toggle {
-            list_open = !list_open;
-            let source = if guide_pressed { "Xbox Guide" } else if pressed(0) { "keyboard" } else { "fallback chord" };
-            log(&format!("menu toggle: open={list_open} source={source}"));
-            list_dirty = true;
-        } else if list_open {
-            // B closes; d-pad left/up = previous, right/down = next. One step per press.
-            // The opening chord takes precedence over d-pad navigation.
-            if pad_down(0x2000) {
-                list_open=false; list_dirty=true; log("menu closed by controller B");
-            } else if (pressed(1) || pad_down(0x4) || pad_down(0x1)) && list_page > 0 {
-                list_page -= 1; list_dirty = true;
-            } else if (pressed(2) || pad_down(0x8) || pad_down(0x2)) && list_page + 1 < draw::pages() {
-                list_page += 1; list_dirty = true;
+        use crate::settings as cfg;
+        let pad_down = |mask: u16| focused && cfg::controller_edge(mask,b,prev_pad);
+        let pad_binding=cfg::effective_controller(prefs.controller,pad.guide_available);
+        let controller_pressed=pad_down(pad_binding);
+        let mods=(if ctrl{cfg::CTRL}else{0})|(if shift{cfg::SHIFT}else{0})|(if alt{cfg::ALT}else{0});
+        let shortcut_held=cfg::shortcut_held(prefs.shortcut,mods,win,key);
+        let keyboard_pressed=focused&&shortcut_held&&!prev_shortcut;
+        let settings_key_held=cfg::shortcut_held(prefs.settings_key,mods,win,key);
+        let settings_pressed=focused&&settings_key_held&&!prev_settings_key;
+        let settings_pad=cfg::settings_pad_available(prefs.settings_pad,pad.guide_available);
+        let settings_pad_pressed=pad_down(settings_pad);
+        let achievements_held=cfg::shortcut_held(prefs.achievements_key,mods,win,key);
+        let achievements_pressed=focused&&achievements_held&&!prev_achievements_key;
+        let achievements_pad_pressed=pad_down(cfg::settings_pad_available(prefs.achievements_pad,pad.guide_available));
+        let mut preview_requested=false;
+        let before_prefs=prefs;
+        let mouse = MOUSE_CLICK.swap(0,Ordering::Relaxed);
+        let clicked = if focused && list_open && mouse != 0 {
+            rect.map(|r| {let (base,_)=draw::drawer_geometry((r.right-r.left) as f32,(r.bottom-r.top) as f32);let s=base*prefs.scale_pct() as f32/100.0;let n=mouse-1;((n&0xffff) as f32/s,((n>>16)&0xffff) as f32/s)})
+        } else {None};
+        // Show the action glyph corresponding to the most recent real UI input.
+        let clicked_hint=controller_hint;
+        let pad_edge=(0..4).any(|i|b[i]&!prev_pad[i]&cfg::DIGITAL!=0);
+        let next_hint=if focused && pad_edge {true} else if focused&&(keyboard_pressed||settings_pressed||achievements_pressed||mouse!=0||(0..keys.len()).any(|i|pressed(i))){false}else{controller_hint};
+        if next_hint!=controller_hint {controller_hint=next_hint;list_dirty=true;}
+        if let Some((start,mut c))=pad_capture {
+            if !focused||!list_open||!settings_open||pressed(16)||pressed(15)||start.elapsed()>Duration::from_secs(20)||clicked.is_some_and(|(x,y)|draw::nav_target(&prefs,clicked_hint,x,y).is_some()) {
+                pad_capture=None;capture_error=false;list_dirty=true;
+            } else {
+                let before=c.pending;
+                match c.sample(b) {
+                    cfg::PadResult::Wait=>{pad_capture=Some((start,c));if c.pending!=before {list_dirty=true;}},
+                    cfg::PadResult::Save(mask)=>{let mut next=prefs;match capture_settings {1=>next.achievements_pad=mask,2=>next.settings_pad=mask,_=>next.controller=mask};
+                        if next.shortcuts_valid(){prefs=next;pad_capture=None;capture_error=false;}else{pad_capture=Some((start,c));capture_error=true;}list_dirty=true;},
+                    cfg::PadResult::Cancel=>{pad_capture=None;capture_error=false;list_dirty=true;},
+                    cfg::PadResult::Invalid=>{pad_capture=Some((start,c));capture_error=true;list_dirty=true;},
+                }
             }
+        } else if let Some((start,armed,pending))=capture {
+            if !focused || !list_open || !settings_open || pressed(16) || pressed(15) || pad_down(0x2000) || start.elapsed()>Duration::from_secs(20) || clicked.is_some_and(|(x,y)|draw::nav_target(&prefs,clicked_hint,x,y).is_some()) {
+                capture=None;capture_error=false;list_dirty=true;
+            } else {
+                let down:Vec<usize>=(0x30..=0x87).filter(|&vk|cfg::candidate(vk)&&key(vk as i32)).collect();
+                if !armed {
+                    if down.is_empty()&&mods==0&&!win&&!key(0x0d){capture=Some((start,true,None));list_dirty=true;}
+                } else if let Some(code)=pending {
+                    if !key((code&255) as i32)&&mods==0&&!win {
+                        let mut next=prefs;match capture_settings {1=>next.achievements_key=code,2=>next.settings_key=code,_=>next.shortcut=code};
+                        if next.shortcuts_valid(){prefs=next;capture=None;capture_error=false;}else{capture=Some((start,true,None));capture_error=true;}list_dirty=true;
+                    }
+                } else if down.len()==1&&!win {
+                    let code=mods|down[0];
+                    if (if capture_settings!=0{cfg::valid_settings_key(code)}else{cfg::valid_shortcut(code)}) {capture=Some((start,true,Some(code)));capture_error=false;list_dirty=true;}
+                    else if !capture_error {capture_error=true;list_dirty=true;}
+                }
+            }
+        } else if pressed(15) { // reserved recovery chord; opens Settings even if Guide is disabled.
+            list_open=true; settings_open=true; settings_page=0; settings_row=0; list_dirty=true;
+            log("settings recovery shortcut");
+        } else if (controller_pressed || keyboard_pressed) && release_deadline.is_none() {
+            list_open = !list_open; settings_open=false; list_dirty=true;
+            let source=if controller_pressed {"controller shortcut"} else {"keyboard"};
+            log(&format!("menu toggle: open={list_open} source={source}"));
+        } else if list_open && (settings_pressed||settings_pad_pressed||achievements_pressed||achievements_pad_pressed||clicked.is_some_and(|(x,y)|draw::nav_target(&prefs,clicked_hint,x,y).is_some())) {
+            let target=if settings_pressed||settings_pad_pressed{true}else if achievements_pressed||achievements_pad_pressed{false}else{clicked.and_then(|(x,y)|draw::nav_target(&prefs,clicked_hint,x,y)).unwrap_or(settings_open)};
+            if target!=settings_open || (target && settings_page!=cfg::ROOT) {settings_open=target;settings_page=cfg::ROOT;settings_row=0;list_dirty=true;}
+        } else if list_open {
+            if settings_open {
+                use crate::settings as cfg;
+                let back=pressed(17)||(pressed(16)&&input_lock::installed())||pad_down(0x2000);
+                if back {
+                    if settings_page==cfg::ROOT {settings_open=false;settings_row=0;}
+                    else {settings_row=settings_page-1;settings_page=cfg::ROOT;}
+                    list_dirty=true;
+                } else if let Some((x,y))=clicked {
+                    if (8.0..336.0).contains(&x) {
+                        if let Some(row)=cfg::row_at(settings_page,y) {
+                            settings_row=row;
+                            if settings_page==cfg::ROOT {
+                                settings_page=row+1;settings_row=0;
+                            } else if settings_page==1&&(row<6&&row%2==0) {capture_settings=row/2;pad_capture=Some((Instant::now(),cfg::PadCapture::default()));capture_error=false;}
+                            else if settings_page==1&&(row<6&&row%2==1) {capture_settings=row/2;capture=Some((Instant::now(),false,None));capture_error=false;}
+                            else if settings_page==2&&row==3 {preview_requested=true;}
+                            else {prefs.change_page(settings_page,row,if x<250.0&&x>=180.0 {-1}else{1});}
+                            list_dirty=true;
+                        }
+                    }
+                } else if pressed(9)||pad_down(0x1) {
+                    settings_row=(settings_row+cfg::page_rows(settings_page)-1)%cfg::page_rows(settings_page);list_dirty=true;
+                } else if pressed(10)||pressed(14)||pad_down(0x2) {
+                    settings_row=(settings_row+1)%cfg::page_rows(settings_page);list_dirty=true;
+                } else if pressed(11)||pressed(12)||pressed(13)||pad_down(0x4)||pad_down(0x8)||pad_down(0x1000) {
+                    let left=pressed(11)||pad_down(0x4);
+                    if settings_page==cfg::ROOT {
+                        if !left && settings_row<4 {settings_page=settings_row+1;settings_row=0;}
+                    } else if settings_page==1&&(settings_row<6&&settings_row%2==0) {
+                        if pressed(13)||pad_down(0x1000){capture_settings=settings_row/2;pad_capture=Some((Instant::now(),cfg::PadCapture::default()));capture_error=false;}
+                    } else if settings_page==1&&(settings_row<6&&settings_row%2==1) {
+                        if pressed(13)||pad_down(0x1000){capture_settings=settings_row/2;capture=Some((Instant::now(),false,None));capture_error=false;}
+                    } else if settings_page==1&&settings_row>=6 {
+                        if settings_row==6||pressed(13)||pad_down(0x1000){prefs.change_page(1,settings_row,1);}
+                    } else if settings_page==2&&settings_row==3 {
+                        if pressed(13)||pad_down(0x1000){preview_requested=true;}
+                    } else {prefs.change_page(settings_page,settings_row,if left{-1}else{1});}
+                    list_dirty=true;
+                }
+            } else if pad_down(0x2000)||(pressed(16)&&input_lock::installed()) {list_open=false;list_dirty=true;}
+            else if (pressed(1)||pressed(9)||pressed(11)||pad_down(0x4)||pad_down(0x1))&&list_page>0 {list_page-=1;list_dirty=true;}
+            else if (pressed(2)||pressed(10)||pressed(12)||pad_down(0x8)||pad_down(0x2))&&list_page+1<draw::pages() {list_page+=1;list_dirty=true;}
+        }
+        if prefs != before_prefs {
+            prefs_saved=prefs.save(); list_dirty=true;
+            log(&format!("settings changed: {prefs:?}; registry saved={prefs_saved}"));
+            if before_prefs.notifications && !prefs.notifications { queue.clear(); toast=None; toast_last_frame=None; unsafe {ShowWindow(toast_win,0); PlaySoundW(std::ptr::null(),std::ptr::null_mut(),0); } }
+            else if !prefs.sound || prefs.volume==0 {unsafe {PlaySoundW(std::ptr::null(),std::ptr::null_mut(),0);}}
         }
         // Replay the real toast locally without modifying achievement state.
         // Keep the same queue and rendering/audio path, even with the drawer open.
         // Ignore repeat presses while a real or preview toast is pending/visible.
-        if pressed(3) {
+        if preview_requested || (capture.is_none() && pad_capture.is_none() && pressed(3)) {
             if rect.is_none() || toast.is_some() || !queue.is_empty() {
                 log("toast preview skipped: game window unavailable or toast busy");
             } else {
-                queue.push_back(0); // id 1: visual/audio preview only
+                queue.push_back((0,true)); // id 1: visual/audio preview only
                 log("toast preview: id=1 (visual/audio only; progress unchanged)");
             }
         }
+        prev_shortcut=cfg::shortcut_held(prefs.shortcut,mods,win,key);
+        prev_settings_key=cfg::shortcut_held(prefs.settings_key,mods,win,key);
+        prev_achievements_key=cfg::shortcut_held(prefs.achievements_key,mods,win,key);
         prev_keys = keys;
         prev_pad = b;
 
+        // Restore the Preview 1 ordering: present the drawer before native pause.
+        // Release any previous closing gate before starting the new transaction.
+        if list_open && !was_open {
+            input_lock::set(std::ptr::null_mut());
+            release_deadline=None;
+        }
         // list
         match (list_open && focused, rect) {
             (true, Some(r)) if list_dirty => {
                 let (cw,ch) = ((r.right-r.left) as f32,(r.bottom-r.top) as f32);
-                let (s, height) = draw::drawer_geometry(cw,ch);
+                let (base, height) = draw::drawer_geometry(cw,ch);
+                let s = base*prefs.scale_pct() as f32/100.0;
                 log(&format!("menu render begin: page={list_page} scale={s}"));
-                if let Some(c) = draw::list(&progress, &icons, list_page, s, height) {
+                let canvas=if settings_open {draw::preferences(&prefs,settings_page,settings_row,s,height,prefs_saved,capture.map(|(_,_,pending)|pending),pad_capture.map(|(_,c)|c.pending),capture_error,capture_settings,controller_hint,input_lock::installed())} else {draw::list_with_hint(&progress,&icons,list_page,s,height,controller_hint,&prefs)};
+                if let Some(c) = canvas {
                     log("menu render OK; presenting");
                     let x = r.left;
                     let y = r.top;
-                    let ok = layer(list_win, &c, x, y, 255);
+                    let ok = layer(list_win, &c, x, y, (255*prefs.opacity_pct()/100) as u8);
                     log(&format!("menu present result={ok}"));
                     if !ok { list_open = false; unsafe { ShowWindow(list_win,0) }; }
                 } else {
@@ -637,7 +767,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
             }
             (true, Some(_)) => {}
             _ => {
-                if list_open && !focused {
+                if list_open && (!focused || rect.is_none()) {
                     list_open = false;
                 }
                 unsafe { ShowWindow(list_win, 0) };
@@ -645,26 +775,50 @@ fn ui(rx: Receiver<(u32, u32)>) {
             }
         }
 
-        // Only request pause after the drawer has been presented successfully.
-        // Close/focus loss/render failure all pass through this transition.
-        if list_open != was_open {
-            if list_open && pause_enabled && focused && rect.is_some() {
-                owned_pause = request_native_pause(game);
-            } else if !list_open {
-                if let Some(owned) = owned_pause.take() { release_native_pause(game,owned); }
-            }
-            was_open = list_open;
+        // Same ordering as Preview 1: successful presentation -> request native
+        // pause with all host input paths open -> activate gate below. No retry
+        // of Escape on an ambiguous result (could accidentally resume the game).
+        if list_open && !was_open && game_focused(game) && rect.is_some() {
+            log(&format!("pause: open transaction; preference={} gate_installed={}",prefs.pause,input_lock::installed()));
+            owned_pause=if prefs.pause {request_native_pause(game)} else {None};
+            was_open=true;
+            if !game_focused(game){list_open=false;}
         }
+        if !list_open && was_open {
+            capture=None;pad_capture=None;capture_error=false;settings_open=false;
+            // Let the host see the entire native resume transaction, not just
+            // Escape keydown. Only resume a pause confirmed to belong to us.
+            input_lock::set(std::ptr::null_mut());
+            log(&format!("pause: close transaction; owned={}",owned_pause.is_some()));
+            if let Some(owned)=owned_pause.take(){release_native_pause(game,owned);}
+            release_deadline=if game_focused(game)&&rect.is_some(){Some(Instant::now()+Duration::from_secs(2))}else{None};
+            was_open=false;
+        }
+        if list_open && game_focused(game) && rect.is_some() {
+            input_lock::set(game);release_deadline=None;
+        } else if !game_focused(game)||rect.is_none(){
+            input_lock::set(std::ptr::null_mut());release_deadline=None;
+        } else if let Some(deadline)=release_deadline {
+            let held=pad.buttons().iter().any(|v|*v&cfg::DIGITAL!=0)
+                || key((prefs.shortcut&255) as i32)||key((prefs.settings_key&255) as i32)||key((prefs.achievements_key&255) as i32)||key(0x1b)||key(0x11)||key(0x10)||key(0x12)||key(0x0d)||key(0x01);
+            if !held||Instant::now()>=deadline {
+                if held {log("input lock: release timeout; fail open");}
+                input_lock::set(std::ptr::null_mut());release_deadline=None;
+                // Synchronize edge detectors to prevent an immediate reopen.
+                prev_pad=pad.buttons();let current_mods=(if key(0x11){cfg::CTRL}else{0})|(if key(0x10){cfg::SHIFT}else{0})|(if key(0x12){cfg::ALT}else{0});prev_shortcut=cfg::shortcut_held(prefs.shortcut,current_mods,key(0x5b)||key(0x5c),key);
+            } else {input_lock::set(game);}
+        } else {input_lock::set(std::ptr::null_mut());}
+        input_lock::poll_sdl();
         // toast
         if toast.is_none() {
-            if let (true, Some(id), Some(r)) = (focused, queue.front().copied(), rect) {
+            if let (true, Some((id,preview)), Some(r)) = (focused, queue.front().copied(), rect) {
                 queue.pop_front();
                 let s = draw::fit_scale((r.right-r.left) as f32,(r.bottom-r.top) as f32,draw::TOAST_W,draw::TOAST_H);
-                if let Some(c) = draw::toast(id, icons.get(id).and_then(|i| i.as_ref()), s) {
+                if let Some(c) = draw::toast_with_preview(id, icons.get(id).and_then(|i| i.as_ref()), s,preview) {
                     log(&format!("toast queued: id={}",id+1));
                     toast = Some((c, Instant::now(), s));
                     toast_last_frame = None;
-                    unsafe { PlaySoundW(sound_w.as_ptr(), std::ptr::null_mut(), 0x4 | 0x1 | 0x2) };
+                    if prefs.sound && prefs.volume>0 { unsafe { PlaySoundW(sound_w[prefs.volume].as_ptr(), std::ptr::null_mut(), 0x4 | 0x1 | 0x2) }; }
                 } else { log("toast render unavailable; progress preserved"); }
             }
         }
@@ -690,7 +844,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(if toast.is_some() { 16 } else { 40 }));
+        std::thread::sleep(Duration::from_millis(if toast.is_some() || list_open || capture.is_some() || pad_capture.is_some() || release_deadline.is_some() { 16 } else { 40 }));
     }
 }
 
