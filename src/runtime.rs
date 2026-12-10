@@ -442,6 +442,7 @@ const TOAST_OUT: f32 = 0.22;
 fn ui(rx: Receiver<(u32, u32)>) {
     log("PORTABLE PREVIEW 0.12 NATIVE PAUSE TEST: startup");
     log("toast preview hotkey: Ctrl+Shift+Alt+T (visual/audio only; panel may be open)");
+    log("theme hotkeys: Ctrl+Shift+F9 next theme, Ctrl+Shift+Alt+E export the active theme");
     let class = wide("VictoryAchievements");
     let wc = WNDCLASSW { style: 0, wndproc, cls_extra: 0, wnd_extra: 0, instance: unsafe { GetModuleHandleW(std::ptr::null()) },
         icon: std::ptr::null_mut(), cursor: std::ptr::null_mut(), background: std::ptr::null_mut(),
@@ -464,6 +465,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
 
     let icons = crate::icons::load_all(&state::dir().join("icons"));
     log(&format!("{} icons", icons.iter().filter(|i| i.is_some()).count()));
+    let mut themes = crate::theme_store::Themes::open(&state::dir());
     let pad = Pad::new();
     let mut game: HANDLE = std::ptr::null_mut();
     let mut last_find = Instant::now() - Duration::from_secs(10);
@@ -480,7 +482,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
     let mut list_dirty = false;
     let mut last_list_rect: Option<(i32,i32,i32,i32)> = None;
     let mut toast_last_frame: Option<(i32,i32,u8)> = None;
-    let mut prev_keys = [false; 4];
+    let mut prev_keys = [false; 6];
     let mut prev_pad = [0u16;4];
     let mut last_locale = Instant::now() - Duration::from_secs(5);
     let mut last_ui_locale = Instant::now() - Duration::from_secs(1);
@@ -524,6 +526,8 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 log(&format!("LARP interface language: {l:?} (F10 setting / startup language)"));
                 crate::locale::set_ui(l); list_dirty=true;
             }
+            // The selected theme file, or theme.txt, changed on disk.
+            if themes.refresh() { list_dirty = true; }
         }
         if last_stats.elapsed() >= Duration::from_secs(30) {
             last_stats = Instant::now();
@@ -575,9 +579,11 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 }
             }
         }
-        // input: Guide / Ctrl+Shift+F8 / fallback LB+RB+d-pad down toggle; PgUp/PgDn or d-pad page
+        // input: Guide / Ctrl+Shift+F8 / fallback LB+RB+d-pad down toggle; PgUp/PgDn or d-pad page;
+        // Ctrl+Shift+Alt+T toast preview; Ctrl+Shift+F9 next theme; Ctrl+Shift+Alt+E theme export
         let key = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
-        let keys = [focused && key(0x11) && key(0x10) && key(0x77), focused && key(0x21), focused && key(0x22), focused && key(0x11) && key(0x10) && key(0x12) && key(0x54)];
+        let keys = [focused && key(0x11) && key(0x10) && key(0x77), focused && key(0x21), focused && key(0x22), focused && key(0x11) && key(0x10) && key(0x12) && key(0x54),
+            focused && key(0x11) && key(0x10) && key(0x78), focused && key(0x11) && key(0x10) && key(0x12) && key(0x45)];
         let pressed = |i: usize| keys[i] && !prev_keys[i];
         let b = pad.buttons();
         // Test each controller separately: never synthesize a chord from two devices.
@@ -612,6 +618,18 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 log("toast preview: id=1 (visual/audio only; progress unchanged)");
             }
         }
+        if pressed(4) {
+            match themes.select_next() {
+                Ok(()) => list_dirty = true,
+                Err(e) => log(&format!("theme: cannot change the selection: {e}")),
+            }
+        }
+        if pressed(5) {
+            match themes.export() {
+                Ok(path) => log(&format!("theme exported: {}", path.display())),
+                Err(e) => log(&format!("theme export failed: {e}")),
+            }
+        }
         prev_keys = keys;
         prev_pad = b;
 
@@ -621,7 +639,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 let (cw,ch) = ((r.right-r.left) as f32,(r.bottom-r.top) as f32);
                 let (s, height) = draw::drawer_geometry(cw,ch);
                 log(&format!("menu render begin: page={list_page} scale={s}"));
-                if let Some(c) = draw::list(&progress, &icons, list_page, s, height) {
+                if let Some(c) = draw::list(&progress, &icons, list_page, s, height, themes.theme()) {
                     log("menu render OK; presenting");
                     let x = r.left;
                     let y = r.top;
@@ -660,7 +678,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
             if let (true, Some(id), Some(r)) = (focused, queue.front().copied(), rect) {
                 queue.pop_front();
                 let s = draw::fit_scale((r.right-r.left) as f32,(r.bottom-r.top) as f32,draw::TOAST_W,draw::TOAST_H);
-                if let Some(c) = draw::toast(id, icons.get(id).and_then(|i| i.as_ref()), s) {
+                if let Some(c) = draw::toast(id, icons.get(id).and_then(|i| i.as_ref()), s, themes.theme()) {
                     log(&format!("toast queued: id={}",id+1));
                     toast = Some((c, Instant::now(), s));
                     toast_last_frame = None;

@@ -36,6 +36,7 @@ No external launcher. No additional application. Just play.
 - Minimal unlock notifications.
 - Smooth, subtle transitions.
 - Achievement notification sound.
+- Themes that you can import, edit and export as files.
 
 ### Controller Integration
 
@@ -194,8 +195,12 @@ Independent builds may differ from the published DLL due to compiler versions an
 | Page Up | Previous page |
 | Page Down | Next page |
 | Ctrl + Shift + Alt + T | Preview unlock notification |
+| Ctrl + Shift + F9 | Next theme |
+| Ctrl + Shift + Alt + E | Export the active theme |
 
 The notification preview does not modify achievement progress or Gamerscore.
+
+For more information about the theme shortcuts, see [Themes](#themes).
 
 ## Xbox Game Bar
 
@@ -222,6 +227,83 @@ Achievement progress is also stored locally, outside the LARP installation direc
 When switching between compatible LARP builds, simply preserve your existing game saves and place the DLL inside the new runtime's `mods` folder.
 
 There is no need to start a new game.
+
+## Themes
+
+A theme sets the colors, gradients, fonts and corner radii of the achievements drawer and the unlock notification.
+Each theme is a plain-text `.ini` file, so you can share a theme as one file.
+
+Meritline includes two themes:
+
+| Theme | File | Description |
+|---|---|---|
+| Dusk | [`themes/dusk.ini`](themes/dusk.ini) | The default theme, built into the DLL. Purple-to-magenta gradient, pink accents and condensed uppercase headings. |
+| Classic | [`themes/classic.ini`](themes/classic.ini) | The dark gray and green look that Meritline used before themes. |
+
+Dusk uses the Bahnschrift Condensed font for headings.
+If that font is not installed, Meritline uses Segoe UI.
+
+### Importing a Theme
+
+1. Copy the theme file into `%LOCALAPPDATA%\victory\Achievements\themes`.
+2. In game, press **Ctrl + Shift + F9** until the theme shows.
+
+**Ctrl + Shift + F9** selects the built-in Dusk theme, then each file in the `themes` folder in name order.
+Meritline saves the selection in `%LOCALAPPDATA%\victory\Achievements\theme.txt`.
+To use the built-in theme again, select it with **Ctrl + Shift + F9** or delete `theme.txt`.
+
+### Exporting a Theme
+
+Press **Ctrl + Shift + Alt + E** in game.
+Meritline writes the active theme, with all of its keys, to a new file in the `themes` folder.
+The file name comes from the theme name, for example `dusk.ini`.
+Meritline does not overwrite a file. If `dusk.ini` exists, the export is `dusk-2.ini`.
+The log file, `%LOCALAPPDATA%\victory\Achievements\achievements.log`, records the path.
+
+### Editing a Theme
+
+Edit the active theme file and save it.
+Meritline reloads the file about 1 second later, while the game runs.
+
+A theme file does not need to contain all keys.
+Each key that is not in the file keeps its value from the built-in theme:
+
+```ini
+[theme]
+name = Blue Dusk
+
+[panel]
+accent = #3a7bd5
+```
+
+Meritline ignores unknown keys and values that are not valid.
+For each one, it writes a warning with the line number to `achievements.log`.
+
+All keys, each with a comment, are in [`themes/dusk.ini`](themes/dusk.ini).
+An exported file has the same comments.
+The values use these formats:
+
+| Value | Format |
+|---|---|
+| Color | `#RRGGBB`, or `#RRGGBBAA` where `AA` is the opacity (`ff` is solid). `#RGB` and `#RGBA` also work. `none` hides the element. |
+| `background` | One color, or two colors separated by a comma for a gradient. |
+| `gradient_angle` | Degrees, as in CSS: `0` is bottom to top, `90` is left to right, `180` is top to bottom. |
+| Font `face` | Up to 4 font names, separated by commas. Meritline uses the first installed font. |
+| Font `weight`, `scale`, `uppercase` | `100` to `900` (`400` is regular, `700` is bold), a size multiplier from `0.5` to `2`, and `yes` or `no`. |
+| Radius | Pixels at 1080p, from `0` to `64`. |
+
+A comment starts with `#` or `;` at the start of a line, or with `;` after a value.
+Meritline does not read theme files that are larger than 64 KiB.
+
+### Previewing a Theme Outside the Game
+
+If you build from source, the `render` example draws the drawer pages and the notification as BMP files:
+
+```powershell
+cargo run --locked --target x86_64-pc-windows-msvc --example render -- "$env:TEMP\meritline-preview" themes\classic.ini
+```
+
+Without a theme file, the example uses the built-in theme.
 
 ## Compatibility
 
@@ -274,6 +356,7 @@ The source code is available for independent security review.
 - [x] Experimental automatic game pause
 - [x] Standalone DLL release
 - [x] Public source code
+- [x] Theme files
 - [ ] Full language mapping validation
 - [ ] Additional runtime compatibility testing
 - [ ] Expanded automatic compatibility discovery
