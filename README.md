@@ -6,6 +6,7 @@
 [![Releases](https://img.shields.io/badge/View-Releases-24292e?style=for-the-badge&logo=github)](https://github.com/iamdopamine/Meritline/releases)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/Code%20License-MIT-blue?style=for-the-badge)](LICENSE)
+[![Follow on X](https://img.shields.io/badge/Follow-@IamDopamine__-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/IamDopamine_)
 
 A native, lightweight achievement overlay for unofficial GTA VI PC runtimes, designed to restore the console achievement experience on PC.
 
