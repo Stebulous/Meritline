@@ -278,7 +278,7 @@ pub fn click_dir(page:usize,row:usize,x:f32)->i32 {let a=value_arrow_x(page,row)
 fn step_wrap(v:usize,n:usize,dir:i32)->usize {(v as i32+dir).rem_euclid(n as i32) as usize}
 // Interface page rows that the runtime handles, because they act on theme files.
 pub const THEME_ROW:usize=3;
-pub const EXPORT_ROW:usize=4;
+pub const FOLDER_ROW:usize=4;
 pub const INTERFACE_RESET_ROW:usize=5;
 pub fn title(page:usize)->&'static str {match page {1=>tr("Controls","Controles"),2=>tr("Notifications","Notificações"),3=>tr("Interface","Interface"),4=>tr("Gameplay","Jogabilidade"),_=>tr("Settings","Configurações")}}
 impl Preferences {
@@ -332,7 +332,7 @@ impl Preferences {
         p.change_page(2,6,1);assert_eq!((p.corner,p.duration),(0,DEFAULT_DURATION));assert!(p.right_side);
         p.change_page(3,INTERFACE_RESET_ROW,1);assert!(!p.right_side);
         // The test notification and theme rows change no preference.
-        let old=p;p.change_page(2,3,1);p.change_page(3,THEME_ROW,1);p.change_page(3,EXPORT_ROW,1);assert_eq!(p,old);
+        let old=p;p.change_page(2,3,1);p.change_page(3,THEME_ROW,1);p.change_page(3,FOLDER_ROW,1);assert_eq!(p,old);
         assert_eq!((click_dir(2,0,240.0),click_dir(2,0,300.0),click_dir(3,THEME_ROW,170.0),click_dir(3,THEME_ROW,260.0)),(-1,1,-1,1));
     }
     #[test] fn bounds_and_reset(){let mut p=Preferences::default();p.change(2,0,1);assert_eq!(p.scale,5);p.change(1,4,1);assert_eq!(p,Preferences::default());}

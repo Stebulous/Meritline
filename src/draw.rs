@@ -569,8 +569,8 @@ pub struct ThemeRow<'a> {
     pub name: &'a str,
     /// The active theme file's name without .ini; `None` for the built-in theme.
     pub file: Option<&'a str>,
-    /// The last export: the file it wrote, or an error.
-    pub exported: Option<Result<&'a str, ()>>,
+    /// The last try to open the themes folder failed.
+    pub folder_error: bool,
 }
 
 /// The settings pages: the root list of categories, or one category's rows.
@@ -608,11 +608,7 @@ pub fn preferences(p:&crate::settings::Preferences,page:usize,selected:usize,s:f
         let on=|v:bool| if v {tr("On","Sim")}else{tr("Off","Não")};
         let reset=(tr("Restore defaults","Restaurar padrões"),String::new(),tr("This category only","Apenas esta categoria").to_owned());
         let theme_desc=match themes.file {Some(file)=>format!("{file}.ini"),None=>tr("Built-in or from the themes folder","Padrão ou da pasta themes").to_owned()};
-        let export_desc=match themes.exported {
-            Some(Ok(file))=>format!("{} {file}",tr("Saved as","Salvo como")),
-            Some(Err(()))=>tr("Could not export the theme","Não foi possível exportar o tema").to_owned(),
-            None=>tr("Save a copy to the themes folder","Salvar uma cópia na pasta themes").to_owned(),
-        };
+        let folder_desc=if themes.folder_error {tr("Could not open the themes folder","Não foi possível abrir a pasta themes")} else {tr("Add, edit or share theme files","Adicione, edite ou compartilhe temas")};
         let seconds=p.notification_seconds();
         let entries:Vec<(&str,String,String)>=match page {
             1=>vec![
@@ -637,7 +633,7 @@ pub fn preferences(p:&crate::settings::Preferences,page:usize,selected:usize,s:f
                 (tr("Panel opacity","Opacidade do painel"),format!("{}%",p.opacity_pct()),tr("Sidebar transparency","Transparência da barra lateral").into()),
                 (tr("Panel side","Lado do painel"),if p.right_side{tr("Right","Direita")}else{tr("Left","Esquerda")}.into(),tr("Edge of the game window","Borda da janela do jogo").into()),
                 (tr("Theme","Tema"),themes.name.to_owned(),theme_desc),
-                (tr("Export theme","Exportar tema"),String::new(),export_desc),
+                (tr("Open themes folder","Abrir pasta themes"),String::new(),folder_desc.into()),
                 reset],
             _=>vec![(tr("Automatic pause","Pausa automática"),on(p.pause).into(),tr("Applies next time you open","Vale na próxima abertura").into()),reset]
         };
@@ -740,7 +736,7 @@ mod layout_tests {
         let mut p = Progress::new();
         p.apply(1, 100, 5);
         p.apply(2, 40, 5);
-        let rows = ThemeRow { name: "Dusk", file: None, exported: Some(Ok("dusk-2.ini")) };
+        let rows = ThemeRow { name: "Dusk", file: None, folder_error: true };
         for theme in [Theme::builtin(), classic] {
             let at = theme.panel.background.sampler(0.0, 0.0, 344.0, 1080.0);
             let background = |c: &mut Canvas, x: usize, y: usize| {

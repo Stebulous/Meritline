@@ -24,7 +24,7 @@ fn main() {
         std::fs::write(out.join(format!("list{}.bmp",page+1)), draw::list_with_hint(&p, &icons, page, 1.0, 1080, false, &prefs, &theme).expect("GDI canvas unavailable").to_bmp()).unwrap();
     }
     // Settings: the root page and each category, with the second row selected.
-    let rows = draw::ThemeRow { name: &theme.name, file: None, exported: None };
+    let rows = draw::ThemeRow { name: &theme.name, file: None, folder_error: false };
     for page in 0..=4 {
         let c = draw::preferences(&prefs, page, 1, 1.0, 1080, true, None, None, false, 0, false, false, &theme, &rows);
         std::fs::write(out.join(format!("settings{page}.bmp")), c.expect("GDI canvas unavailable").to_bmp()).unwrap();

@@ -540,7 +540,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
     let mut settings_row = 0usize;
     log(&format!("settings loaded: {prefs:?}"));
     let mut themes = crate::theme_store::Themes::open(&state::dir(), crate::settings::load_theme());
-    let mut theme_export: Option<Result<String,()>> = None;
+    let mut theme_folder_error = false;
     let mut last_theme_poll = Instant::now();
     let mut list_page = 0usize;
     let mut list_dirty = false;
@@ -758,7 +758,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
                         if settings_row==6||pressed(13)||pad_down(0x1000){prefs.change_page(1,settings_row,1);}
                     } else if settings_page==2&&settings_row==3 {
                         if pressed(13)||pad_down(0x1000){preview_requested=true;}
-                    } else if settings_page==3&&settings_row==cfg::EXPORT_ROW {
+                    } else if settings_page==3&&settings_row==cfg::FOLDER_ROW {
                         if pressed(13)||pad_down(0x1000){apply=Some((settings_page,settings_row,1));}
                     } else {apply=Some((settings_page,settings_row,if left{-1}else{1}));}
                     list_dirty=true;
@@ -772,14 +772,18 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 (3,cfg::THEME_ROW)|(3,cfg::INTERFACE_RESET_ROW) => {
                     if row==cfg::THEME_ROW {themes.step(dir);} else {themes.select(None); prefs.change_page(page,row,dir);}
                     prefs_saved=crate::settings::save_theme(themes.selection());
-                    theme_export=None;
                     log(&format!("theme selected: {:?}; registry saved={prefs_saved}",themes.selection()));
                 }
-                (3,cfg::EXPORT_ROW) => {
-                    theme_export=Some(match themes.export() {
-                        Ok(path)=>{log(&format!("theme exported: {}",path.display()));Ok(path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default())}
-                        Err(e)=>{log(&format!("theme export failed: {e}"));Err(())}
-                    });
+                (3,cfg::FOLDER_ROW) => {
+                    theme_folder_error=match crate::theme_store::prepare_folder(&state::dir()) {
+                        Ok(dir)=>{
+                            // A result above 32 is success.
+                            let code=unsafe {ShellExecuteW(std::ptr::null_mut(),wide("open").as_ptr(),wide(&dir.to_string_lossy()).as_ptr(),std::ptr::null(),std::ptr::null(),1)} as isize;
+                            log(&format!("themes folder open: {} result={code}",dir.display()));
+                            code<=32
+                        }
+                        Err(e)=>{log(&format!("themes folder unavailable: {e}"));true}
+                    };
                 }
                 _ => prefs.change_page(page,row,dir),
             }
@@ -821,7 +825,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
                 let (base, height) = draw::drawer_geometry(cw,ch);
                 let s = base*prefs.scale_pct() as f32/100.0;
                 log(&format!("menu render begin: page={list_page} scale={s}"));
-                let rows=draw::ThemeRow{name:&themes.theme().name,file:themes.name(),exported:theme_export.as_ref().map(|r|r.as_ref().map(String::as_str).map_err(|_|()))};
+                let rows=draw::ThemeRow{name:&themes.theme().name,file:themes.name(),folder_error:theme_folder_error};
                 let canvas=if settings_open {draw::preferences(&prefs,settings_page,settings_row,s,height,prefs_saved,capture.map(|(_,_,pending)|pending),pad_capture.map(|(_,c)|c.pending),capture_error,capture_settings,controller_hint,input_lock::installed(),themes.theme(),&rows)} else {draw::list_with_hint(&progress,&icons,list_page,s,height,controller_hint,&prefs,themes.theme())};
                 if let Some(c) = canvas {
                     log("menu render OK; presenting");
@@ -857,7 +861,7 @@ fn ui(rx: Receiver<(u32, u32)>) {
             if !game_focused(game){list_open=false;}
         }
         if !list_open && was_open {
-            capture=None;pad_capture=None;capture_error=false;settings_open=false;theme_export=None;
+            capture=None;pad_capture=None;capture_error=false;settings_open=false;theme_folder_error=false;
             // Let the host see the entire native resume transaction, not just
             // Escape keydown. Only resume a pause confirmed to belong to us.
             input_lock::set(std::ptr::null_mut());

@@ -154,52 +154,30 @@ impl Themes {
         self.reload();
     }
 
-    /// Writes the active theme, with every key, to a new file in the themes folder.
-    pub fn export(&self) -> io::Result<PathBuf> {
-        export(&self.data, &self.theme)
-    }
 }
 
-/// Writes `theme` to `themes\<name>.ini`, or `<name>-2.ini` and so on: never over a file.
-pub fn export(data: &Path, theme: &Theme) -> io::Result<PathBuf> {
+/// The shipped theme files, as (file name without .ini, text). Dusk is not here: it is built in.
+/// Each file has every key with its comment, so it is also a starting point for a new theme.
+pub const SHIPPED: [(&str, &str); 2] = [
+    ("classic", include_str!("../themes/classic.ini")),
+    ("midnight", include_str!("../themes/midnight.ini")),
+];
+
+/// Makes the themes folder ready to open: creates it, and if it has no theme files, writes the
+/// shipped theme files into it. Never writes over a file. Returns the folder.
+pub fn prepare_folder(data: &Path) -> io::Result<PathBuf> {
     let dir = folder(data);
     std::fs::create_dir_all(&dir)?;
-    let stem = file_stem(&theme.name);
-    for n in 1..100 {
-        let path = dir.join(if n == 1 { format!("{stem}.{EXTENSION}") } else { format!("{stem}-{n}.{EXTENSION}") });
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                f.write_all(theme.to_ini().as_bytes())?;
-                return Ok(path);
+    if theme_files(data).is_empty() {
+        for (name, text) in SHIPPED {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(format!("{name}.{EXTENSION}"))) {
+                Ok(mut f) => f.write_all(text.as_bytes())?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
         }
     }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many exported copies"))
-}
-
-/// A file name for a theme name: lowercase letters and digits joined by '-'.
-fn file_stem(name: &str) -> String {
-    let mut stem = String::new();
-    for c in name.chars().flat_map(char::to_lowercase) {
-        if c.is_alphanumeric() {
-            stem.push(c);
-        } else if !stem.is_empty() && !stem.ends_with('-') {
-            stem.push('-');
-        }
-    }
-    let mut stem: String = stem.trim_end_matches('-').chars().take(40).collect();
-    while stem.ends_with('-') {
-        stem.pop();
-    }
-    let reserved = ["con", "prn", "aux", "nul"].contains(&stem.as_str())
-        || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.ends_with(|c: char| c.is_ascii_digit()));
-    match stem.as_str() {
-        "" => "theme".into(),
-        _ if reserved => format!("{stem}-theme"),
-        _ => stem,
-    }
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -222,34 +200,35 @@ mod tests {
     }
 
     #[test]
-    fn file_stems() {
-        assert_eq!(file_stem("Dusk"), "dusk");
-        assert_eq!(file_stem("  Neon / Dusk*  v2 "), "neon-dusk-v2");
-        assert_eq!(file_stem("暗い夜"), "暗い夜");
-        assert_eq!(file_stem("***"), "theme");
-        assert_eq!(file_stem("CON"), "con-theme");
-        assert_eq!(file_stem("com1"), "com1-theme");
-        assert_eq!(file_stem("computer"), "computer");
-        assert_eq!(file_stem(&"a".repeat(60)).len(), 40);
+    fn prepare_folder_adds_the_shipped_themes_once() {
+        let tmp = TempDir::new("prepare");
+        let data = &tmp.0.join("new");
+        assert_eq!(prepare_folder(data).unwrap(), folder(data));
+        assert_eq!(available(data), ["classic", "midnight"]);
+        for (name, text) in SHIPPED {
+            let parsed = Theme::parse(&read(&folder(data).join(format!("{name}.ini"))).unwrap());
+            assert!(parsed.warnings.is_empty() && parsed.missing.is_empty(), "{name}");
+            assert_eq!(parsed.theme, Theme::parse(text).theme);
+        }
+        // A folder with a theme file is not changed, even after the user deletes a shipped file.
+        std::fs::write(folder(data).join("classic.ini"), "[theme]\nname = Mine\n").unwrap();
+        std::fs::remove_file(folder(data).join("midnight.ini")).unwrap();
+        prepare_folder(data).unwrap();
+        assert_eq!(available(data), ["classic"]);
+        assert_eq!(read(&folder(data).join("classic.ini")).unwrap(), "[theme]\nname = Mine\n");
     }
 
     #[test]
-    fn select_cycle_reload_and_export() {
+    fn select_cycle_and_reload() {
         let tmp = TempDir::new("themes");
         let data = &tmp.0;
         let mut themes = Themes::open(data, None);
         assert_eq!((themes.name(), themes.theme()), (None, &Theme::builtin()));
         assert_eq!(themes.position(), (0, 1));
 
-        // Export never overwrites; exported files are complete and import cleanly.
-        let first = themes.export().unwrap();
-        let second = themes.export().unwrap();
-        assert_eq!(first.file_name().unwrap(), "dusk.ini");
-        assert_eq!(second.file_name().unwrap(), "dusk-2.ini");
-        let parsed = Theme::parse(&read(&first).unwrap());
-        assert!(parsed.warnings.is_empty() && parsed.missing.is_empty());
-        assert_eq!(&parsed.theme, themes.theme());
-
+        for name in ["dusk", "dusk-2"] {
+            std::fs::write(folder(data).join(format!("{name}.ini")), crate::theme::BUILTIN).unwrap();
+        }
         std::fs::write(folder(data).join("Classic.INI"), include_str!("../themes/classic.ini")).unwrap();
         std::fs::write(folder(data).join("notes.txt"), "not a theme").unwrap();
         assert_eq!(available(data), ["Classic", "dusk", "dusk-2"]);

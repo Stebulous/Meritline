@@ -103,6 +103,10 @@ extern "system" {
 extern "system" {
     pub fn PlaySoundW(s: *const u16, m: HANDLE, flags: u32) -> i32;
 }
+#[link(name = "shell32")]
+extern "system" {
+    pub fn ShellExecuteW(w: HANDLE, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> HANDLE;
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

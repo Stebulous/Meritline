@@ -12,9 +12,9 @@ pub const MAX_BYTES: usize = 64 * 1024;
 const HEADER: &str = "\
 # Meritline theme
 #
-# Import: put this file in %LOCALAPPDATA%\\victory\\Achievements\\themes, then select it in
-# Settings > Interface > Theme. Export theme, on the same page, saves the active theme to
-# that folder. Saved changes to the active theme show while the game runs.
+# Install: put this file in %LOCALAPPDATA%\\victory\\Achievements\\themes (Settings >
+# Interface > Open themes folder), then select it in Settings > Interface > Theme. Saved
+# changes to the active theme show while the game runs.
 #
 # Colors are #RRGGBB, or #RRGGBBAA where AA is the opacity (ff solid, 00 invisible).
 # \"none\" hides an element. A background is one color, or two comma-separated colors for a
@@ -266,7 +266,7 @@ impl Theme {
         Parsed { theme, warnings, missing }
     }
 
-    /// The complete theme as a theme file (every key, with comments): the export format.
+    /// The complete theme as a theme file: every key, with comments. The shipped files use this form.
     pub fn to_ini(&self) -> String {
         let mut copy = self.clone();
         let mut out = String::from(HEADER);
@@ -402,7 +402,7 @@ fn font_slots<'a>(section: &'static str, f: &'a mut Font) -> [Slot<'a>; 4] {
     ]
 }
 
-/// Every key of the file format, in file order: the one list that parsing, exporting and
+/// Every key of the file format, in file order: the one list that parsing, writing (to_ini) and
 /// the completeness test share.
 fn slots(t: &mut Theme) -> Vec<Slot<'_>> {
     use Value::{Color as C, Colors, Number, Text};
@@ -482,10 +482,10 @@ mod tests {
     }
 
     #[test]
-    fn export_round_trips() {
+    fn to_ini_round_trips() {
         for theme in [Theme::builtin(), classic()] {
             let text = theme.to_ini();
-            // Over a different base, so a key the export left out would show up as a difference.
+            // Over a different base, so a key that to_ini left out would show up as a difference.
             let other = if theme.name == "Dusk" { classic() } else { Theme::builtin() };
             let parsed = Theme::parse_over(other, &text);
             assert_eq!(parsed.warnings, Vec::<String>::new());

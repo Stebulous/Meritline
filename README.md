@@ -54,7 +54,7 @@ The v1.1 source is currently available on `main` (package version `1.1.0-preview
 - Smooth, subtle transitions.
 - Top navigation bar with trophy and settings icons.
 - Button prompts that reflect the configured navigation shortcuts.
-- Themes that you can import, edit and export as files.
+- Themes as plain-text files that you can edit and share.
 
 ### Native Settings
 
@@ -64,7 +64,7 @@ All preferences can be changed directly inside Meritline using a controller, key
 |---|---|
 | Controls | Open/close shortcuts, Achievements and Settings navigation shortcuts, Xbox/PlayStation prompt style, optional controller opening shortcut. |
 | Notifications | Unlock alerts, sound, volume, position, duration and test notification. |
-| Interface | Overlay scale and opacity, panel side, theme and theme export. |
+| Interface | Overlay scale and opacity, panel side, theme and a shortcut to the themes folder. |
 | Gameplay | Automatic game pause. |
 
 Select a shortcut, press the desired supported key or controller button combination, and release it to save. Conflicting or reserved shortcuts are rejected. Preferences can be restored independently in each category without resetting achievements.
@@ -250,9 +250,20 @@ Meritline includes three themes:
 Dusk uses the Bahnschrift Condensed font for headings.
 If that font is not installed, Meritline uses Segoe UI.
 
+### Opening the Themes Folder
+
+Select **Settings → Interface → Open themes folder**.
+Meritline opens `%LOCALAPPDATA%\victory\Achievements\themes` in File Explorer.
+If the folder does not exist, Meritline creates it.
+If the folder contains no theme files, Meritline adds `classic.ini` and `midnight.ini` to it.
+Meritline does not overwrite a file.
+
+If the folder does not open, the row shows **Could not open the themes folder**, and `achievements.log` records the cause.
+Under Wine or Proton, the folder opens in the Wine file browser.
+
 ### Importing a Theme
 
-1. Copy the theme file into `%LOCALAPPDATA%\victory\Achievements\themes`.
+1. Copy the theme file into the themes folder.
 2. In game, open **Settings → Interface → Theme**.
 3. Press Left or Right until the theme shows.
 
@@ -260,16 +271,9 @@ If that font is not installed, Meritline uses Segoe UI.
 Meritline saves the selection with the other preferences.
 **Restore defaults** on the Interface page selects the built-in theme again.
 
-### Exporting a Theme
-
-Select **Settings → Interface → Export theme**.
-Meritline writes the active theme, with all of its keys, to a new file in the `themes` folder.
-The file name comes from the theme name, for example `dusk.ini`.
-Meritline does not overwrite a file. If `dusk.ini` exists, the export is `dusk-2.ini`.
-The row shows the name of the new file.
-
 ### Editing a Theme
 
+To start a new theme, copy `classic.ini` or `midnight.ini` in the themes folder to a new file name, then select the new file.
 Edit the active theme file and save it.
 Meritline reloads the file about 1 second later, while the game runs.
 
@@ -288,7 +292,7 @@ Meritline ignores unknown keys and values that are not valid.
 For each one, it writes a warning with the line number to `%LOCALAPPDATA%\victory\Achievements\achievements.log`.
 
 All keys, each with a comment, are in [`themes/dusk.ini`](themes/dusk.ini).
-An exported file has the same comments.
+The `classic.ini` and `midnight.ini` files that Meritline adds to the themes folder also contain all keys and comments.
 The values use these formats:
 
 | Value | Format |
