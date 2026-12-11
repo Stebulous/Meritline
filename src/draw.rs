@@ -14,6 +14,36 @@ use std::ffi::c_void;
 /// Arial "Liberation Sans", so both names are here.
 const FALLBACK_FACES: [&str; 7] = ["Segoe UI", "Noto Sans", "Selawik", "Open Sans", "Arial", "Liberation Sans", "DejaVu Sans"];
 
+/// Whether the font selected into `dc` is `face`, and the family of the font file GDI selected.
+/// GetTextFaceW alone is not enough: for a face that a substitution entry maps to another font,
+/// Wine returns the face that was asked for. The font file's family name is the truth; a face
+/// name that differs from it is still accepted when it is the same family by its first word
+/// and GetTextFaceW confirms it, as for "Bahnschrift Condensed", a named instance of Bahnschrift.
+unsafe fn selected_face_is(dc: HANDLE, face: &str) -> (bool, String) {
+    let mut got = [0u16; 64];
+    let n = GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr()).clamp(0, got.len() as i32) as usize;
+    let reported = String::from_utf16_lossy(&got[..n]).trim_end_matches('\0').to_owned();
+    let Some(family) = outline_family(dc) else { return (reported.eq_ignore_ascii_case(face), reported) };
+    let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_lowercase();
+    let same = family.eq_ignore_ascii_case(face) || (reported.eq_ignore_ascii_case(face) && first(&family) == first(face));
+    (same, family)
+}
+
+/// The family name stored in the selected TrueType or OpenType font file; `None` for other fonts.
+unsafe fn outline_family(dc: HANDLE) -> Option<String> {
+    // OUTLINETEXTMETRICW on 64-bit Windows: otmpFamilyName, a byte offset into the
+    // structure, is at byte 200 of the 232-byte fixed part.
+    const FAMILY_AT: usize = 200;
+    const _: () = assert!(std::mem::size_of::<usize>() == 8);
+    let size = GetOutlineTextMetricsW(dc, 0, std::ptr::null_mut()) as usize;
+    if size < 232 { return None; }
+    let mut buf = vec![0u8; size];
+    if GetOutlineTextMetricsW(dc, size as u32, buf.as_mut_ptr()) == 0 { return None; }
+    let at = usize::from_le_bytes(buf[FAMILY_AT..FAMILY_AT + 8].try_into().ok()?);
+    let units: Vec<u16> = buf.get(at..)?.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&u| u != 0).collect();
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
 thread_local! {
     /// Faces that GDI substituted: not installed, so not tried again.
     static MISSING_FACES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
@@ -293,12 +323,14 @@ impl Canvas {
                 let selected = Selected { dc: self.dc, font: f, old };
                 // GDI substitutes missing faces silently: keep this one only if it is the face asked
                 // for. The last face is kept whatever GDI gives for it.
-                let mut got = [0u16; 64];
-                let n = GetTextFaceW(self.dc, got.len() as i32, got.as_mut_ptr()).clamp(0, got.len() as i32) as usize;
-                let got = String::from_utf16_lossy(&got[..n]);
-                if last || got.trim_end_matches('\0').eq_ignore_ascii_case(face) {
+                let (installed, family) = selected_face_is(self.dc, face);
+                if installed || last {
+                    if !installed && MISSING_FACES.with(|m| m.borrow_mut().insert(format!("\0{family}"))) {
+                        crate::runtime::log(&format!("font: no listed face is installed; using {family}"));
+                    }
                     return Some(selected);
                 }
+                crate::runtime::log(&format!("font: {face} is not installed (GDI substitutes {family})"));
                 MISSING_FACES.with(|m| m.borrow_mut().insert((*face).to_owned()));
             }
         }
@@ -744,11 +776,10 @@ mod layout_tests {
     #[test]
     fn missing_faces_fall_back_to_an_installed_sans_serif_face() {
         let mut c = Canvas::new(8, 8).expect("canvas");
+        // The family of the font file GDI selected: a substitution entry cannot hide it.
         let face = |c: &mut Canvas, font: &Font| {
             let _selected = c.font("Aa", 16.0, font).expect("a font");
-            let mut got = [0u16; 64];
-            let n = unsafe { GetTextFaceW(c.dc, 64, got.as_mut_ptr()) } as usize;
-            String::from_utf16_lossy(&got[..n]).trim_end_matches('\0').to_owned()
+            unsafe { outline_family(c.dc) }.expect("an outline font")
         };
         let missing = Font { face: "No Such Face, Nor This One".into(), weight: 400, scale: 1.0, uppercase: false };
         let first = face(&mut c, &missing);
@@ -756,6 +787,9 @@ mod layout_tests {
         // Again, with the missing faces remembered: the same face.
         assert_eq!(face(&mut c, &missing), first);
         assert!(MISSING_FACES.with(|m| m.borrow().contains("No Such Face")));
+        // A face that is installed is used.
+        let installed = Font { face: first.clone(), weight: 700, scale: 1.0, uppercase: false };
+        assert_eq!(face(&mut c, &installed), first);
     }
 
     #[test]
