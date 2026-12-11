@@ -9,6 +9,16 @@ use crate::theme::{Color, Fill, Font, Panel, Theme};
 use crate::win::*;
 use std::ffi::c_void;
 
+/// Sans-serif faces to use when none of a font's faces is installed. Wine and Proton have no
+/// Segoe UI; Linux systems usually have one of the others, and Proton has Arial. Wine names its
+/// Arial "Liberation Sans", so both names are here.
+const FALLBACK_FACES: [&str; 7] = ["Segoe UI", "Noto Sans", "Selawik", "Open Sans", "Arial", "Liberation Sans", "DejaVu Sans"];
+
+thread_local! {
+    /// Faces that GDI substituted: not installed, so not tried again.
+    static MISSING_FACES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+}
+
 pub struct Canvas {
     pub dc: HANDLE,
     bmp: HANDLE,
@@ -246,35 +256,50 @@ impl Canvas {
         }
     }
 
-    /// Selects the first installed face of `font` (CJK text uses a CJK face) at `px` pixels.
+    /// Selects the first installed face of `font` (CJK text uses a CJK face) at `px` pixels,
+    /// then the first installed face of `FALLBACK_FACES`.
     fn font(&mut self, s: &str, px: f32, font: &Font) -> Option<Selected> {
         let cjk = s.chars().any(|ch| matches!(ch as u32, 0x3000..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af));
-        let faces: Vec<&str> = if cjk {
+        let wanted: Vec<&str> = if cjk {
             use crate::locale::{self, Locale};
             let lang = if s.chars().any(|ch| matches!(ch as u32, 0xac00..=0xd7af)) { Locale::Ko }
                 else if s.chars().any(|ch| matches!(ch as u32, 0x3040..=0x30ff)) { Locale::Ja }
                 else if matches!(locale::active(), Locale::ZhCn | Locale::ZhTw | Locale::Ja) { locale::active() }
                 else { locale::ui() };
-            vec![match lang { Locale::ZhCn => "Microsoft YaHei UI", Locale::ZhTw => "Microsoft JhengHei UI", Locale::Ja => "Yu Gothic UI", Locale::Ko => "Malgun Gothic", _ => "Segoe UI" }]
+            match lang {
+                Locale::ZhCn => vec!["Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC"],
+                Locale::ZhTw => vec!["Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC"],
+                Locale::Ja => vec!["Yu Gothic UI", "Meiryo", "MS Gothic", "Noto Sans CJK JP"],
+                Locale::Ko => vec!["Malgun Gothic", "Noto Sans CJK KR"],
+                _ => vec![],
+            }
         } else {
-            let faces: Vec<&str> = font.faces().collect();
-            if faces.is_empty() { vec!["Segoe UI"] } else { faces }
+            font.faces().collect()
         };
+        let mut faces: Vec<&str> = Vec::new();
+        for face in wanted.into_iter().chain(FALLBACK_FACES) {
+            if !faces.iter().any(|f| f.eq_ignore_ascii_case(face)) { faces.push(face); }
+        }
         for (i, face) in faces.iter().enumerate() {
+            let last = i + 1 == faces.len();
+            if !last && MISSING_FACES.with(|m| m.borrow().contains(*face)) { continue; }
             unsafe {
                 let name = wide(face);
-                let f = CreateFontW(-(px.round() as i32), 0, 0, 0, font.weight as i32, 0, 0, 0, 1, 0, 0, 5, 0, name.as_ptr());
+                // FF_SWISS | VARIABLE_PITCH: if GDI must substitute, it picks a sans-serif face.
+                let f = CreateFontW(-(px.round() as i32), 0, 0, 0, font.weight as i32, 0, 0, 0, 1, 0, 0, 5, 0x22, name.as_ptr());
                 if f.is_null() { continue; }
                 let old = SelectObject(self.dc, f);
                 if old.is_null() || old as isize == -1 { DeleteObject(f); continue; }
                 let selected = Selected { dc: self.dc, font: f, old };
-                // GDI substitutes missing faces silently: keep this one only if it is the face asked for.
+                // GDI substitutes missing faces silently: keep this one only if it is the face asked
+                // for. The last face is kept whatever GDI gives for it.
                 let mut got = [0u16; 64];
                 let n = GetTextFaceW(self.dc, got.len() as i32, got.as_mut_ptr()).clamp(0, got.len() as i32) as usize;
                 let got = String::from_utf16_lossy(&got[..n]);
-                if i + 1 == faces.len() || got.trim_end_matches('\0').eq_ignore_ascii_case(face) {
+                if last || got.trim_end_matches('\0').eq_ignore_ascii_case(face) {
                     return Some(selected);
                 }
+                MISSING_FACES.with(|m| m.borrow_mut().insert((*face).to_owned()));
             }
         }
         None
@@ -714,6 +739,23 @@ mod layout_tests {
 
     fn channels(p: u32) -> [u32; 4] {
         [p >> 24, (p >> 16) & 255, (p >> 8) & 255, p & 255]
+    }
+
+    #[test]
+    fn missing_faces_fall_back_to_an_installed_sans_serif_face() {
+        let mut c = Canvas::new(8, 8).expect("canvas");
+        let face = |c: &mut Canvas, font: &Font| {
+            let _selected = c.font("Aa", 16.0, font).expect("a font");
+            let mut got = [0u16; 64];
+            let n = unsafe { GetTextFaceW(c.dc, 64, got.as_mut_ptr()) } as usize;
+            String::from_utf16_lossy(&got[..n]).trim_end_matches('\0').to_owned()
+        };
+        let missing = Font { face: "No Such Face, Nor This One".into(), weight: 400, scale: 1.0, uppercase: false };
+        let first = face(&mut c, &missing);
+        assert!(FALLBACK_FACES.iter().any(|f| f.eq_ignore_ascii_case(&first)), "{first}");
+        // Again, with the missing faces remembered: the same face.
+        assert_eq!(face(&mut c, &missing), first);
+        assert!(MISSING_FACES.with(|m| m.borrow().contains("No Such Face")));
     }
 
     #[test]

@@ -20,8 +20,9 @@ const HEADER: &str = "\
 # \"none\" hides an element. A background is one color, or two comma-separated colors for a
 # gradient. gradient_angle and selection_angle are in degrees, as in CSS: 0 is bottom to top,
 # 90 is left to right.
-# Fonts: face lists installed fonts in order of preference, weight is 100 to 900 (400 regular,
-# 700 bold), scale multiplies the size (0.5 to 2), and uppercase is yes or no.
+# Fonts: face lists up to 4 fonts in order of preference (if none is installed, a common
+# sans-serif font is used), weight is 100 to 900 (400 regular, 700 bold), scale multiplies the
+# size (0.5 to 2), and uppercase is yes or no.
 # Radii are in pixels at 1080p. Keys that are not in the file keep the default theme's values.
 ";
 
