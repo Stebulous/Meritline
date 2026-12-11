@@ -586,7 +586,7 @@ pub fn preferences(p:&crate::settings::Preferences,page:usize,selected:usize,s:f
     c.rrect(16.0*s,108.0*s,312.0*s,s,0.0,t.divider);
     // The selected row: its fill and marker, and the text colors on it.
     let highlight=|c:&mut Canvas,y:f32,rh:f32,inset:f32| {
-        c.fill(8.0*s,y*s,328.0*s,rh*s,2.0*s,&t.selection);
+        c.fill(8.0*s,y*s,328.0*s,rh*s,t.selection_radius*s,&t.selection);
         c.rrect(8.0*s,(y+inset)*s,2.0*s,(rh-2.0*inset)*s,0.0,t.selection_marker);
     };
     let colors=|on:bool| if on {(t.selection_text,t.selection_muted)} else {(t.text,t.muted)};

@@ -152,6 +152,7 @@ pub struct Panel {
     pub icon_radius: f32,
     /// The selected settings row.
     pub selection: Fill,
+    pub selection_radius: f32,
     pub selection_text: Color,
     pub selection_muted: Color,
     pub selection_marker: Color,
@@ -429,6 +430,7 @@ fn slots(t: &mut Theme) -> Vec<Slot<'_>> {
         slot("panel", "icon_radius", "", Number(&mut p.icon_radius, 0.0, R)),
         slot("panel", "selection", "Selected settings row: one color, or two for a gradient", Colors(&mut p.selection.from, &mut p.selection.to)),
         slot("panel", "selection_angle", "", Number(&mut p.selection.angle, -360.0, 360.0)),
+        slot("panel", "selection_radius", "Corner radius; half the row height or more makes a pill", Number(&mut p.selection_radius, 0.0, R)),
         slot("panel", "selection_text", "Name and value on the selected row", C(&mut p.selection_text)),
         slot("panel", "selection_muted", "Description and arrows on the selected row", C(&mut p.selection_muted)),
         slot("panel", "selection_marker", "Bar at the left of the selected row", C(&mut p.selection_marker)),
@@ -474,6 +476,9 @@ mod tests {
         let classic = classic();
         assert_eq!(classic.name, "Classic");
         assert_ne!(classic, Theme::builtin());
+        let midnight = Theme::parse(include_str!("../themes/midnight.ini"));
+        assert_eq!((midnight.warnings, midnight.missing), (Vec::<String>::new(), Vec::<String>::new()));
+        assert_eq!(midnight.theme.name, "Midnight");
     }
 
     #[test]

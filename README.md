@@ -239,12 +239,13 @@ When switching between compatible runtime builds, preserve your existing saves a
 A theme sets the colors, gradients, fonts and corner radii of the panel, the settings pages and the unlock notification.
 Each theme is a plain-text `.ini` file, so you can share a theme as one file.
 
-Meritline includes two themes:
+Meritline includes three themes:
 
 | Theme | File | Description |
 |---|---|---|
 | Dusk | [`themes/dusk.ini`](themes/dusk.ini) | The default theme, built into the DLL. Purple-to-magenta gradient, pink accents, condensed uppercase headings and light selected rows. |
 | Classic | [`themes/classic.ini`](themes/classic.ini) | The dark gray and green look of Meritline before themes. |
+| Midnight | [`themes/midnight.ini`](themes/midnight.ini) | A console-style look: charcoal surfaces, white text and progress, rounded white selection and a rounded notification. |
 
 Dusk uses the Bahnschrift Condensed font for headings.
 If that font is not installed, Meritline uses Segoe UI.
@@ -297,7 +298,7 @@ The values use these formats:
 | `gradient_angle`, `selection_angle` | Degrees, as in CSS: `0` is bottom to top, `90` is left to right, `180` is top to bottom. |
 | Font `face` | Up to 4 font names, separated by commas. Meritline uses the first installed font. |
 | Font `weight`, `scale`, `uppercase` | `100` to `900` (`400` is regular, `700` is bold), a size multiplier from `0.5` to `2`, and `yes` or `no`. |
-| Radius | Pixels at 1080p, from `0` to `64`. |
+| Radius | Pixels at 1080p, from `0` to `64`. A `selection_radius` of half the row height or more gives a pill shape. |
 
 A comment starts with `#` or `;` at the start of a line, or with `;` after a value.
 Meritline does not read theme files that are larger than 64 KiB.
