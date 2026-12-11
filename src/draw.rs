@@ -14,39 +14,63 @@ use std::ffi::c_void;
 /// Arial "Liberation Sans", so both names are here.
 const FALLBACK_FACES: [&str; 7] = ["Segoe UI", "Noto Sans", "Selawik", "Open Sans", "Arial", "Liberation Sans", "DejaVu Sans"];
 
-/// Whether the font selected into `dc` is `face`, and the family of the font file GDI selected.
-/// GetTextFaceW alone is not enough: for a face that a substitution entry maps to another font,
-/// Wine returns the face that was asked for. The font file's family name is the truth; a face
-/// name that differs from it is still accepted when it is the same family by its first word
-/// and GetTextFaceW confirms it, as for "Bahnschrift Condensed", a named instance of Bahnschrift.
+/// Whether the font selected into `dc` is `face`, and a name of the font GDI selected.
+/// GDI substitutes missing faces silently, and Wine hides some substitutions: for a face that a
+/// FontSubstitutes or Wine Replacements entry maps to another font, GetTextFaceW returns the
+/// face that was asked for, and for a Replacements entry the font's family name is the face that
+/// was asked for too. Proton maps "Segoe UI" to Times New Roman this way. The names in the font
+/// file itself are the truth; GetTextFaceW is used only for fonts without a name table.
 unsafe fn selected_face_is(dc: HANDLE, face: &str) -> (bool, String) {
+    if let Some(names) = file_names(dc) {
+        return (names_match(face, &names), names[0].clone());
+    }
     let mut got = [0u16; 64];
     let n = GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr()).clamp(0, got.len() as i32) as usize;
     let reported = String::from_utf16_lossy(&got[..n]).trim_end_matches('\0').to_owned();
-    let Some(family) = outline_family(dc) else { return (reported.eq_ignore_ascii_case(face), reported) };
-    let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_lowercase();
-    let same = family.eq_ignore_ascii_case(face) || (reported.eq_ignore_ascii_case(face) && first(&family) == first(face));
-    (same, family)
+    (reported.eq_ignore_ascii_case(face), reported)
 }
 
-/// The family name stored in the selected TrueType or OpenType font file; `None` for other fonts.
-unsafe fn outline_family(dc: HANDLE) -> Option<String> {
-    // OUTLINETEXTMETRICW on 64-bit Windows: otmpFamilyName, a byte offset into the
-    // structure, is at byte 200 of the 232-byte fixed part.
-    const FAMILY_AT: usize = 200;
-    const _: () = assert!(std::mem::size_of::<usize>() == 8);
-    let size = GetOutlineTextMetricsW(dc, 0, std::ptr::null_mut()) as usize;
-    if size < 232 { return None; }
-    let mut buf = vec![0u8; size];
-    if GetOutlineTextMetricsW(dc, size as u32, buf.as_mut_ptr()) == 0 { return None; }
-    let at = usize::from_le_bytes(buf[FAMILY_AT..FAMILY_AT + 8].try_into().ok()?);
-    let units: Vec<u16> = buf.get(at..)?.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&u| u != 0).collect();
-    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+/// Whether `face` names the font that has these names: one of them, a longer form of one of them
+/// ("Bahnschrift Condensed" is a named instance of the font "Bahnschrift"), or a shorter form
+/// ("Segoe UI" for the font "Segoe UI Semibold").
+fn names_match(face: &str, names: &[String]) -> bool {
+    let face = face.to_lowercase();
+    names.iter().map(|n| n.to_lowercase()).any(|n| n == face || face.starts_with(&format!("{n} ")) || n.starts_with(&format!("{face} ")))
+}
+
+/// The names that the selected font's file gives itself, in every language: the family, full,
+/// typographic family and WWS family names (IDs 1, 4, 16 and 21 of the OpenType name table).
+/// `None` for a font without a name table.
+unsafe fn file_names(dc: HANDLE) -> Option<Vec<String>> {
+    const GDI_ERROR: u32 = u32::MAX;
+    let tag = u32::from_le_bytes(*b"name");
+    let size = GetFontData(dc, tag, 0, std::ptr::null_mut(), 0);
+    if size == GDI_ERROR || !(6..=1 << 20).contains(&size) { return None; }
+    let mut table = vec![0u8; size as usize];
+    if GetFontData(dc, tag, 0, table.as_mut_ptr().cast(), size) != size { return None; }
+    let u16_at = |at: usize| table.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let (count, strings) = (u16_at(2)?, u16_at(4)?);
+    let mut names: Vec<String> = Vec::new();
+    for record in (0..count).map(|i| 6 + 12 * i) {
+        let (Some(platform), Some(id), Some(len), Some(offset)) = (u16_at(record), u16_at(record + 6), u16_at(record + 8), u16_at(record + 10)) else { break };
+        if !matches!(id, 1 | 4 | 16 | 21) { continue; }
+        let Some(bytes) = table.get(strings + offset..strings + offset + len) else { continue };
+        let name = match platform {
+            // Unicode and Windows names are UTF-16, big-endian; Macintosh names are 8-bit.
+            0 | 3 => String::from_utf16_lossy(&bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c)).collect::<Vec<_>>()),
+            1 => bytes.iter().map(|&b| b as char).collect(),
+            _ => continue,
+        };
+        if !name.is_empty() && !names.contains(&name) { names.push(name); }
+    }
+    (!names.is_empty()).then_some(names)
 }
 
 thread_local! {
-    /// Faces that GDI substituted: not installed, so not tried again.
-    static MISSING_FACES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    /// Whether each face that was tried is installed, so that each face is checked once.
+    static FACES: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+    /// Set once the "no listed face is installed" line is in the log.
+    static FALLBACK_LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub struct Canvas {
@@ -312,7 +336,8 @@ impl Canvas {
         }
         for (i, face) in faces.iter().enumerate() {
             let last = i + 1 == faces.len();
-            if !last && MISSING_FACES.with(|m| m.borrow().contains(*face)) { continue; }
+            let known = FACES.with(|f| f.borrow().get(*face).copied());
+            if !last && known == Some(false) { continue; }
             unsafe {
                 let name = wide(face);
                 // FF_SWISS | VARIABLE_PITCH: if GDI must substitute, it picks a sans-serif face.
@@ -321,17 +346,23 @@ impl Canvas {
                 let old = SelectObject(self.dc, f);
                 if old.is_null() || old as isize == -1 { DeleteObject(f); continue; }
                 let selected = Selected { dc: self.dc, font: f, old };
-                // GDI substitutes missing faces silently: keep this one only if it is the face asked
-                // for. The last face is kept whatever GDI gives for it.
-                let (installed, family) = selected_face_is(self.dc, face);
+                // Keep this face only if it is installed. The last face is kept whatever GDI gives.
+                if known == Some(true) { return Some(selected); }
+                let (installed, got) = if known.is_none() { selected_face_is(self.dc, face) } else { (false, String::new()) };
+                if known.is_none() {
+                    FACES.with(|f| f.borrow_mut().insert((*face).to_owned(), installed));
+                    if installed {
+                        if i > 0 { crate::runtime::log(&format!("font: using {face}")); }
+                    } else {
+                        crate::runtime::log(&format!("font: {face} is not installed (GDI substitutes {got})"));
+                    }
+                }
                 if installed || last {
-                    if !installed && MISSING_FACES.with(|m| m.borrow_mut().insert(format!("\0{family}"))) {
-                        crate::runtime::log(&format!("font: no listed face is installed; using {family}"));
+                    if !installed && !FALLBACK_LOGGED.replace(true) {
+                        crate::runtime::log("font: no listed face is installed; using what GDI substitutes");
                     }
                     return Some(selected);
                 }
-                crate::runtime::log(&format!("font: {face} is not installed (GDI substitutes {family})"));
-                MISSING_FACES.with(|m| m.borrow_mut().insert((*face).to_owned()));
             }
         }
         None
@@ -776,20 +807,32 @@ mod layout_tests {
     #[test]
     fn missing_faces_fall_back_to_an_installed_sans_serif_face() {
         let mut c = Canvas::new(8, 8).expect("canvas");
-        // The family of the font file GDI selected: a substitution entry cannot hide it.
-        let face = |c: &mut Canvas, font: &Font| {
+        // The names in the font file GDI selected: no substitution entry can change them.
+        let names = |c: &mut Canvas, font: &Font| {
             let _selected = c.font("Aa", 16.0, font).expect("a font");
-            unsafe { outline_family(c.dc) }.expect("an outline font")
+            unsafe { file_names(c.dc) }.expect("a font with a name table")
         };
         let missing = Font { face: "No Such Face, Nor This One".into(), weight: 400, scale: 1.0, uppercase: false };
-        let first = face(&mut c, &missing);
-        assert!(FALLBACK_FACES.iter().any(|f| f.eq_ignore_ascii_case(&first)), "{first}");
-        // Again, with the missing faces remembered: the same face.
-        assert_eq!(face(&mut c, &missing), first);
-        assert!(MISSING_FACES.with(|m| m.borrow().contains("No Such Face")));
+        let first = names(&mut c, &missing);
+        let fallback = FALLBACK_FACES.iter().find(|f| names_match(f, &first)).unwrap_or_else(|| panic!("not a fallback face: {first:?}"));
+        // Again, with the missing faces remembered: the same font.
+        assert_eq!(names(&mut c, &missing), first);
+        assert_eq!(FACES.with(|f| f.borrow().get("No Such Face").copied()), Some(false));
         // A face that is installed is used.
-        let installed = Font { face: first.clone(), weight: 700, scale: 1.0, uppercase: false };
-        assert_eq!(face(&mut c, &installed), first);
+        let installed = Font { face: fallback.to_string(), weight: 700, scale: 1.0, uppercase: false };
+        assert!(names_match(fallback, &names(&mut c, &installed)));
+    }
+
+    #[test]
+    fn face_names_match_the_font_file() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(names_match("Segoe UI", &names(&["Segoe UI", "Segoe UI Bold"])));
+        assert!(names_match("segoe ui", &names(&["Segoe UI Semibold"])));
+        assert!(names_match("Bahnschrift Condensed", &names(&["Bahnschrift"])));
+        // Proton's replacement for Segoe UI, and a face that only shares a first word.
+        assert!(!names_match("Segoe UI", &names(&["Times New Roman", "Liberation Serif"])));
+        assert!(!names_match("Segoe UI", &names(&["Segoe Print"])));
+        assert!(!names_match("Noto Sans", &names(&["Noto Serif"])));
     }
 
     #[test]

@@ -300,7 +300,7 @@ The values use these formats:
 | Color | `#RRGGBB`, or `#RRGGBBAA` where `AA` is the opacity (`ff` is solid). `#RGB` and `#RGBA` also work. `none` hides the element. |
 | `background`, `selection` | One color, or two colors separated by a comma for a gradient. |
 | `gradient_angle`, `selection_angle` | Degrees, as in CSS: `0` is bottom to top, `90` is left to right, `180` is top to bottom. |
-| Font `face` | Up to 4 font names, separated by commas. Meritline uses the first installed font. If none is installed, Meritline uses the first installed font of Segoe UI, Noto Sans, Selawik, Open Sans, Arial, Liberation Sans and DejaVu Sans. Wine and Proton do not include Segoe UI. |
+| Font `face` | Up to 4 font names, separated by commas. Meritline uses the first installed font. If none is installed, Meritline uses the first installed font of Segoe UI, Noto Sans, Selawik, Open Sans, Arial, Liberation Sans and DejaVu Sans. Wine and Proton do not include Segoe UI, and Proton replaces it with Times New Roman. Meritline reads the name in the font file, so it skips that replacement. |
 | Font `weight`, `scale`, `uppercase` | `100` to `900` (`400` is regular, `700` is bold), a size multiplier from `0.5` to `2`, and `yes` or `no`. |
 | Radius | Pixels at 1080p, from `0` to `64`. A `selection_radius` of half the row height or more gives a pill shape. |
 

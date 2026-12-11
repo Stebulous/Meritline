@@ -81,7 +81,7 @@ extern "system" {
         charset: u32, outp: u32, clipp: u32, quality: u32, pitch: u32, face: *const u16) -> HANDLE;
     pub fn SetTextColor(dc: HANDLE, c: u32) -> u32;
     pub fn GetTextFaceW(dc: HANDLE, c: i32, name: *mut u16) -> i32;
-    pub fn GetOutlineTextMetricsW(dc: HANDLE, size: u32, otm: *mut u8) -> u32;
+    pub fn GetFontData(dc: HANDLE, table: u32, offset: u32, buf: *mut c_void, size: u32) -> u32;
     pub fn SetBkMode(dc: HANDLE, m: i32) -> i32;
     pub fn GdiFlush() -> i32;
 }
